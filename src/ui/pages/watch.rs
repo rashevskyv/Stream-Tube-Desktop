@@ -456,6 +456,7 @@ impl WatchPage {
                         let pl = this.player.clone();
                         let chapters = w.chapters.clone();
                         let heatmap = w.heatmap.clone();
+                        let is_music = w.is_music;
                         let full = VideoItem {
                             id: w.id.clone(),
                             title: w.title.clone(),
@@ -465,11 +466,15 @@ impl WatchPage {
                             thumbnail: innertube::default_thumb(&w.id),
                             views_text: Some(w.views_text.clone()),
                             published_text: Some(w.date_text.clone()),
+                            published_ts: w.published_ts,
                             is_live: w.is_live,
                             ..Default::default()
                         };
                         pl.update(cx, |p, cx| {
                             if p.video.as_ref().map(|v| v.id == full.id).unwrap_or(false) {
+                                if is_music && s.music_normal_speed {
+                                    p.set_speed_unsaved(1.0);
+                                }
                                 p.chapters = chapters;
                                 p.heatmap = heatmap;
                                 let dur = p.video.as_ref().and_then(|v| v.duration_secs);
@@ -795,7 +800,23 @@ impl WatchPage {
                                             .when_some(w.channel.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
                                     ),
                             )
-                            .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx))),
+                            .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx)))
+                            .child(
+                                // views and how long ago, from the card that opened the video when there is one
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .text_xs()
+                                    .text_color(p.text2)
+                                    .when(!s.hide_view_counts && !w.views_text.is_empty(), |d| d.child(w.views_text.clone()))
+                                    .child(
+                                        w.published_ts
+                                            .or(video_item.published_ts)
+                                            .or_else(|| video_item.published_text.as_deref().and_then(crate::api::json::parse_relative_time))
+                                            .map(crate::api::json::relative_from_ts)
+                                            .unwrap_or_else(|| w.date_text.clone()),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1881,7 +1902,20 @@ impl WatchPage {
         if self.related_more_loading {
             col = col.child(spinner(cx));
         }
-        col.into_any_element()
+        // Ctrl + wheel over the list resizes the thumbnails
+        col.on_scroll_wheel(cx.listener(|_, e: &ScrollWheelEvent, _, cx| {
+            if !e.modifiers.control {
+                return;
+            }
+            let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
+            if dy != 0.0 {
+                let step = if dy > 0.0 { 12 } else { -12 };
+                store::update_settings(|s| s.up_next_thumbnail_width = (s.up_next_thumbnail_width as i32 + step).clamp(96, 320) as u32);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }))
+        .into_any_element()
     }
 }
 
@@ -1915,15 +1949,17 @@ impl Render for WatchPage {
         }
         let vp = ui.viewport;
         let avail = vp.width - px(48.);
-        let side_w = px(402.);
+        // the text beside each thumbnail keeps its 234 px when Ctrl + wheel makes thumbnails bigger
+        let side_w = px(234. + settings.up_next_thumbnail_width as f32);
         let two_col = avail > px(1000.);
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
-        let max_primary = ((vp.height - px(56. + 120.)) * (16. / 9.)).max(px(1280.));
+        // 190 = top bar + padding + title + the channel row, so none of it falls below the screen
+        let max_primary = ((vp.height - px(56. + 190.)) * (16. / 9.)).max(px(1280.));
         let primary_w = if two_col { (avail - side_w - px(24.)).min(max_primary) } else { avail };
         let full_height = theater && settings.theater_full_height;
         let player_h = if theater {
-            (vp.width * (9. / 16.)).min(vp.height - px(56. + 120.))
+            (vp.width * (9. / 16.)).min(vp.height - px(56. + 190.))
         } else {
             primary_w * (9. / 16.)
         };

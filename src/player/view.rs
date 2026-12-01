@@ -1,6 +1,6 @@
 //! Video surface + YouTube-style controls.
 use super::aspect;
-use super::controller::{KeyboardFeedback, Player, CAPTION_MARGIN};
+use super::controller::{KeyboardFeedback, Player, Vot, CAPTION_MARGIN};
 use crate::i18n::{t as translate, tf};
 use crate::api::json::format_duration;
 use crate::api::services;
@@ -70,6 +70,8 @@ enum Menu {
     Speed,
     Captions,
     Audio,
+    /// the voice-over translation button: off, or the language to voice it in
+    Voice,
     Equalizer,
     Aspect,
     AudioOnly,
@@ -384,7 +386,9 @@ impl Render for PlayerView {
                             .justify_center()
                             .child(img(SharedString::from(t)).h(relative(0.7)).rounded_xl().object_fit(ObjectFit::Contain))
                             .child(
+                                // a click brings the picture back
                                 div()
+                                    .id("audio-only-off")
                                     .absolute()
                                     .top_3()
                                     .left_3()
@@ -395,10 +399,16 @@ impl Render for PlayerView {
                                     .py_1()
                                     .rounded_md()
                                     .bg(hsla(0., 0., 0., 0.6))
+                                    .hover(|s| s.bg(hsla(0., 0., 0.25, 0.8)))
+                                    .cursor_pointer()
                                     .text_xs()
                                     .text_color(white())
                                     .child(icon("headphones").size_4().text_color(white()))
-                                    .child(translate("Audio only")),
+                                    .child(translate("Audio only"))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.player.update(cx, |p, cx| p.set_audio_only(false, cx));
+                                    })),
                             ),
                     )
                 })
@@ -1643,6 +1653,57 @@ impl PlayerView {
                         })),
                 )
             })
+            .when(!ui.shorts && !self.player.read(cx).streams.as_ref().is_some_and(|i| i.is_live), |d| {
+                // one click steps through the usual speeds; the full range is in the settings menu
+                let speed = self.player.read(cx).speed;
+                d.child(
+                    div()
+                        .id("c-speed")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(if compact { px(32.) } else { px(40.) })
+                        .min_w(if compact { px(32.) } else { px(40.) })
+                        .px_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                        .text_color(white())
+                        .text_sm()
+                        .child(speed_label(speed))
+                        .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Playback speed")).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.player.update(cx, |p, cx| {
+                                let next = [1.0, 1.25, 1.5, 1.75, 2.0].into_iter().find(|s| *s > p.speed + 0.001).unwrap_or(1.0);
+                                p.set_speed(next);
+                                cx.notify();
+                            });
+                        })),
+                )
+            })
+            .when(!ui.shorts && !self.player.read(cx).streams.as_ref().is_some_and(|i| i.is_live), |d| {
+                let vot =self.player.read(cx).vot.clone();
+                let tip = match &vot {
+                    Vot::Off => translate("Voice-over translation").to_string(),
+                    Vot::Working(None) => translate("Translating…").to_string(),
+                    Vot::Working(Some(s)) => format!("{} (~{s} s)", translate("Translating…")),
+                    Vot::On(_) => translate("Turn off voice-over translation").to_string(),
+                    Vot::Failed(e) => format!("{}: {e}", translate("Translation failed")),
+                };
+                d.child(
+                    ctl_btn("c-vot", "languages")
+                        .when(matches!(vot, Vot::On(_)), |b| b.bg(hsla(0., 0., 1., 0.3)))
+                        .when(matches!(vot, Vot::Working(_)), |b| b.opacity(0.5))
+                        .when(matches!(vot, Vot::Failed(_)), |b| b.opacity(0.35))
+                        .tooltip(move |window, cx| component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let just_closed = this.menu_closed_at.elapsed() < std::time::Duration::from_millis(400);
+                            this.menu = if this.menu.is_some() || just_closed { None } else { Some(Menu::Voice) };
+                            cx.notify();
+                        })),
+                )
+            })
             .when(!has_captions, |d| {
                 // like youtube.com, the button stays, dimmed, when a video has no captions
                 d.child(
@@ -2043,6 +2104,26 @@ impl PlayerView {
                             this.player.update(cx, |p, cx| p.set_audio_track(Some(t3), cx));
                         })),
                     );
+                }
+            }
+            Menu::Voice => {
+                let lang = store::settings_snapshot().vot_lang.clone();
+                let active = pl.vot_active();
+                panel = panel
+                    .child(header("Voice-over translation", Menu::Main, cx))
+                    .child(row("vot-off".into(), None, translate("Off").into(), None, !active).on_click(cx.listener(|t, _, _, cx| {
+                        t.menu = None;
+                        t.player.update(cx, |p, cx| {
+                            if p.vot_active() {
+                                p.toggle_vot(cx);
+                            }
+                        });
+                    })));
+                for (code, name) in [("ru", "Russian"), ("en", "English"), ("kk", "Kazakh")] {
+                    panel = panel.child(row(SharedString::from(format!("vot-{code}")), None, translate(name).into(), None, active && lang == code).on_click(cx.listener(move |t, _, _, cx| {
+                        t.menu = None;
+                        t.player.update(cx, |p, cx| p.start_vot(code, cx));
+                    })));
                 }
             }
             Menu::Equalizer => {

@@ -582,6 +582,42 @@ impl SettingsPage {
                 cx,
             ))
             .child(row("Force original audio", "Play the original language instead of auto-dubbed tracks", switch("orig", s.original_audio, |s, v| s.original_audio = v, cx), cx))
+            .child(row(
+                "Preferred dubbed audio",
+                "Play the dubbed track in this language when the video has one (made by the author or auto-dubbed by YouTube)",
+                self.choice("dub-lang", &[(String::new(), "Off"), ("uk".to_string(), "Ukrainian"), ("ru".to_string(), "Russian"), ("en".to_string(), "English")], s.dub_lang.clone(), |s, v| s.dub_lang = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Backup dubbed audio",
+                "Used when the video has no dub in the preferred language",
+                self.choice("dub-lang2", &[(String::new(), "Off"), ("uk".to_string(), "Ukrainian"), ("ru".to_string(), "Russian"), ("en".to_string(), "English")], s.dub_lang2.clone(), |s, v| s.dub_lang2 = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Voice-over when there is no dub",
+                "Turn on the voice-over translation only if the video has no dubbed track in your language and isn't in it already",
+                switch("vot-fallback", s.vot_fallback, |s, v| s.vot_fallback = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Voice-over translation for every video",
+                "Turn on Yandex's voice-over translation as each video starts (otherwise use the button in the player)",
+                switch("vot-auto", s.vot_auto, |s, v| s.vot_auto = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Voice-over language",
+                "Yandex voices translations in these languages only",
+                self.choice("vot-lang", &[("ru".to_string(), "Russian"), ("en".to_string(), "English"), ("kk".to_string(), "Kazakh")], s.vot_lang.clone(), |s, v| s.vot_lang = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Original audio under the translation",
+                "Volume of the original voice while the translation plays",
+                self.choice("vot-vol", &[(0u32, "0%"), (10, "10%"), (20, "20%"), (35, "35%"), (50, "50%")], s.vot_original_volume, |s, v| s.vot_original_volume = v, cx),
+                cx,
+            ))
     }
 
     fn tweaks(&self, cx: &mut Context<Self>) -> Div {
@@ -758,12 +794,14 @@ impl SettingsPage {
                 cx,
             ))
             .child(row("Preferred codec", "", self.choice("codec", &[("vp9".to_string(), "VP9"), ("av1".to_string(), "AV1"), ("h264".to_string(), "H.264")], s.codec_pref.clone(), |s, v| s.codec_pref = v, cx), cx))
-            .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
+            .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x"), (2.5, "2.5x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
+            .child(row("Normal speed for music videos", "Music videos start at 1x, whatever the default or channel speed is", switch("msp", s.music_normal_speed, |s, v| s.music_normal_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
+            .child(row("Audio only when the window loses focus", "No picture is decoded while another window is in front; it comes back when you return", switch("aou", s.audio_only_unfocused, |s, v| s.audio_only_unfocused = v, cx), cx))
             .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))

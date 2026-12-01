@@ -300,6 +300,19 @@ pub fn post_json_status(url: &str, body: &Value, headers: &[(&str, &str)]) -> Re
     send_json_status(agent().post(url), body, headers)
 }
 
+/// POST (or PUT) a JSON body and return the status and the raw response bytes.
+pub fn send_json_bytes(put: bool, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(u16, Vec<u8>)> {
+    let mut req = if put { agent().put(url) } else { agent().post(url) }.header("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut resp = req.send(serde_json::to_vec(body)?).with_context(|| format!("{} {url}", if put { "PUT" } else { "POST" }))?;
+    let status = resp.status().as_u16();
+    let mut buf = Vec::new();
+    resp.body_mut().with_config().limit(16 * 1024 * 1024).reader().read_to_end(&mut buf)?;
+    Ok((status, buf))
+}
+
 pub(super) fn post_session_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
     let request = agent().post(url).config().max_redirects(0).build();
     send_json_status(request, body, headers)

@@ -137,6 +137,7 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .child(img(SharedString::from(url)).size_full().rounded(radius).aspect_ratio(w / h).object_fit(ObjectFit::Cover))
         .child(crate::player::preview::slot_marker(&v.id, cx))
         .children(badge(v, cx))
+        .child(watch_later_button(v))
         .when_some(progress.filter(|p| *p > 0.01), |d, pr| {
             d.child(
                 // a rectangle would stick out past the rounded bottom corners, so the bar
@@ -196,26 +197,7 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }));
     let v2 = v.clone();
     if save_to_watch_later {
-        items.push(MenuItem::new("clock", t("Save to Watch later"), move |_, cx| {
-            let local = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later");
-            if let Some(wl) = &local {
-                store::playlist_add(wl.id, &v2);
-            }
-            if let Some(session) = crate::api::auth::session_identity() {
-                let id = v2.id.clone();
-                let saved_locally = local.is_some();
-                cx.spawn(async move |cx| {
-                    let result = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, true)).await;
-                    let _ = cx.update(|cx| match result {
-                        Ok(()) => toast(cx, t("Saved to Watch later")),
-                        Err(_) if saved_locally => toast(cx, t("Saved locally. Couldn't save to YouTube Watch later")),
-                        Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
-                    });
-                }).detach();
-            } else if local.is_some() {
-                toast(cx, t("Saved to Watch later"));
-            }
-        }));
+        items.push(MenuItem::new("clock", t("Save to Watch later"), move |_, cx| save_to_watch_later_now(&v2, cx)));
     }
     let v3 = v.clone();
     items.push(MenuItem::new("bookmark", t("Save to playlist…"), move |window, cx| {
@@ -282,6 +264,56 @@ fn video_menu_items_with(v: &VideoItem, save_to_watch_later: bool) -> Vec<MenuIt
     }
     items.extend(extras);
     items
+}
+
+/// Saves the video to the local Watch later list and, when signed in, to YouTube's.
+fn save_to_watch_later_now(v: &VideoItem, cx: &mut App) {
+    let local = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later");
+    if let Some(wl) = &local {
+        store::playlist_add(wl.id, v);
+    }
+    if let Some(session) = crate::api::auth::session_identity() {
+        let id = v.id.clone();
+        let saved_locally = local.is_some();
+        cx.spawn(async move |cx| {
+            let result = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, true)).await;
+            let _ = cx.update(|cx| match result {
+                Ok(()) => toast(cx, t("Saved to Watch later")),
+                Err(_) if saved_locally => toast(cx, t("Saved locally. Couldn't save to YouTube Watch later")),
+                Err(_) => toast(cx, t("Couldn't save to that YouTube playlist")),
+            });
+        }).detach();
+    } else if local.is_some() {
+        toast(cx, t("Saved to Watch later"));
+    }
+}
+
+/// The clock button in a thumbnail's top-left corner, shown while the pointer is
+/// over its card, as on the classic youtube.com: a click saves to Watch later.
+fn watch_later_button(v: &VideoItem) -> Stateful<Div> {
+    let v = v.clone();
+    div()
+        .id(SharedString::from(format!("wl-{}", v.id)))
+        .absolute()
+        .top(px(6.))
+        .left(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size_7()
+        .rounded_md()
+        .bg(hsla(0., 0., 0., 0.75))
+        .hover(|s| s.bg(hsla(0., 0., 0., 0.95)))
+        .cursor_pointer()
+        .invisible()
+        .group_hover("card", |s| s.visible())
+        .child(icon("clock").size_4().text_color(gpui::white()))
+        .tooltip(|window, cx| Tooltip::new(t("Save to Watch later")).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            save_to_watch_later_now(&v, cx);
+        })
 }
 
 fn is_watched_in_history(id: &str) -> bool {

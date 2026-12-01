@@ -81,6 +81,9 @@ pub struct WatchInfo {
     pub title: String,
     pub views_text: String,
     pub date_text: String,
+    /// exact upload time (unix seconds) and whether YouTube files the video under Music
+    pub published_ts: Option<i64>,
+    pub is_music: bool,
     pub likes_text: Option<String>,
     pub description: String,
     pub description_links: Vec<DescriptionLink>,
@@ -262,6 +265,8 @@ pub struct StreamInfo {
     pub view_count: Option<u64>,
     pub description: String,
     pub is_live: bool,
+    /// YouTube files it under Music (or the channel is an auto-generated "- Topic" one)
+    pub is_music: bool,
     pub hls_url: Option<String>,
     pub video: Vec<StreamFormat>,
     pub audio: Vec<StreamFormat>,

@@ -1344,6 +1344,16 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
             w.title = title;
         }
     }
+    // the exact upload time and the category are only in the WEB player response
+    if let Ok(r) = call_with_context("player", json!({ "videoId": video_id }), json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION } })) {
+        let m = r.pointer("/microformat/playerMicroformatRenderer");
+        w.published_ts = m
+            .and_then(|m| m.get("publishDate"))
+            .and_then(Value::as_str)
+            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+            .map(|d| d.timestamp());
+        w.is_music = m.and_then(|m| m.get("category")).and_then(Value::as_str) == Some("Music");
+    }
     Ok(w)
 }
 

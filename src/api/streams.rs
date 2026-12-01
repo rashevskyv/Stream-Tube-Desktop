@@ -507,6 +507,11 @@ pub fn hls_media_name(l: &str) -> Option<String> {
     Some(rest.split('"').next()?.to_string())
 }
 
+/// The dub languages the user asked for in settings, best first, lower-case ("uk", "ru").
+pub fn dub_prefs(st: &crate::store::Settings) -> Vec<String> {
+    [&st.dub_lang, &st.dub_lang2].into_iter().filter(|l| !l.is_empty()).map(|l| l.to_lowercase()).collect()
+}
+
 /// Which HLS audio rendition to play: the user's pick, else the original
 /// (when forced) or the interface-language dub, else the original.
 pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<String> {
@@ -518,7 +523,15 @@ pub fn hls_audio_choice(info: &StreamInfo, picked: Option<&str>) -> Option<Strin
     }
     let st = crate::store::settings_snapshot();
     let original = info.audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone());
-    if !st.original_audio {
+    for lang in dub_prefs(&st) {
+        if let Some(a) = info.audio.iter().find(|a| {
+            let code = a.quality_label.to_lowercase();
+            code == lang || code.starts_with(&format!("{lang}-"))
+        }) {
+            return a.audio_language.clone();
+        }
+    }
+    if !st.original_audio && st.dub_lang.is_empty() {
         let lang = st.language.to_lowercase();
         if let Some(a) = info.audio.iter().find(|a| {
             let code = a.quality_label.to_lowercase();
@@ -904,6 +917,7 @@ fn parse_player(r: &Value) -> StreamInfo {
         hls_url: s(&sd, "/hlsManifestUrl"),
         ..Default::default()
     };
+    info.is_music = s(r, "/microformat/playerMicroformatRenderer/category").as_deref() == Some("Music") || info.author.ends_with(" - Topic");
     for f in sd.get("adaptiveFormats").and_then(Value::as_array).into_iter().flatten() {
         if let Some(sf) = parse_format(f) {
             if sf.is_audio {
@@ -1320,6 +1334,8 @@ pub fn pick_formats<'a>(
             if !l.is_empty() {
                 cands = l;
             }
+        } else if let Some(l) = dub_prefs(&st).into_iter().find(|l| cands.iter().any(|a| a.audio_language.as_deref().is_some_and(|x| x.to_lowercase().starts_with(l.as_str())))) {
+            cands.retain(|a| a.audio_language.as_deref().is_some_and(|x| x.to_lowercase().starts_with(l.as_str())));
         } else if !st.original_audio
             && cands.iter().any(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false))
         {
