@@ -536,6 +536,7 @@ impl Render for PlaylistPage {
                     col = col.child(div().py_8().text_sm().text_color(p.text2).child(t("No videos match")));
                 }
                 let vs = &shown;
+                let thumb_w = store::settings_snapshot().playlist_thumbnail_width as f32;
                 // a list of the user's own: local, or an account playlist the account can edit
                 // (its Favorites can be public, so it may not have been loaded through the account)
                 let account_favorites = matches!(&self.source, Source::Remote(id) if crate::ui::app::account_favorites_id(cx).as_ref() == Some(id));
@@ -560,8 +561,9 @@ impl Render for PlaylistPage {
                         .items_center()
                         .gap_2()
                         .child(div().w_6().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
-                        .child(div().flex_1().min_w_0().child(compact_row_with(
+                        .child(div().flex_1().min_w_0().child(crate::ui::cards::compact_row_wide(
                             v,
+                            thumb_w,
                             false,
                             Some({
                                 let entity = cx.entity().downgrade();
@@ -602,7 +604,7 @@ impl Render for PlaylistPage {
                 if self.loading_more {
                     col = col.child(spinner(cx));
                 }
-                col.into_any_element()
+                col.on_scroll(|e, _, cx| crate::ui::cards::zoom_thumbs(e, cx, |s| &mut s.playlist_thumbnail_width)).into_any_element()
             }
         };
         page_scroll("pl-scroll", &self.scroll).child(div().flex().items_start().gap_6().px_6().pt_6().pb_24().child(header).child(list))

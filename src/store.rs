@@ -28,6 +28,8 @@ pub struct Settings {
     pub comment_text_percent: u32,
     /// video grid card size in percent of normal; Ctrl + wheel over a grid changes it
     pub grid_card_percent: u32,
+    /// thumbnail width in playlist lists; Ctrl + wheel changes it
+    pub playlist_thumbnail_width: u32,
     /// empty space left and right of every page, in percent of the window width
     pub margin_left_pct: u32,
     pub margin_right_pct: u32,
@@ -204,6 +206,7 @@ impl Default for Settings {
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             comment_text_percent: 100,
             grid_card_percent: 100,
+            playlist_thumbnail_width: 168,
             margin_left_pct: 0,
             margin_right_pct: 0,
             region: "US".into(),
@@ -400,6 +403,7 @@ fn normalize_settings(s: &mut Settings) {
     }
     s.comment_text_percent = s.comment_text_percent.clamp(60, 250);
     s.grid_card_percent = s.grid_card_percent.clamp(50, 250);
+    s.playlist_thumbnail_width = s.playlist_thumbnail_width.clamp(96, 480);
     s.margin_left_pct = s.margin_left_pct.min(MAX_MARGIN_PCT);
     s.margin_right_pct = s.margin_right_pct.min(MAX_MARGIN_PCT);
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];

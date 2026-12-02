@@ -702,6 +702,28 @@ pub fn compact_row_with(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn
     compact_row(v, size(px(168.), px(94.)), active, on_click, extra, cx)
 }
 
+/// A compact row with a `width` px thumbnail; its text grows with it (168 px is normal size).
+pub fn compact_row_wide(v: &VideoItem, width: f32, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
+    compact_row_scaled(v, size(px(width), px((width * 9. / 16.).round())), width / 168., active, on_click, extra, cx)
+}
+
+/// Ctrl + wheel resizes the thumbnails of a list: `width` is the setting to change.
+pub fn zoom_thumbs(e: &ScrollEvent, cx: &mut App, width: impl Fn(&mut store::Settings) -> &mut u32) {
+    if !e.modifiers.control {
+        return;
+    }
+    let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
+    if dy == 0.0 {
+        return;
+    }
+    store::update_settings(|s| {
+        let w = width(s);
+        *w = if dy > 0.0 { *w + 12 } else { w.saturating_sub(12) }.clamp(96, 480);
+    });
+    cx.refresh_windows();
+    cx.stop_propagation();
+}
+
 /// A compact row with its thumbnail at `thumb_size`; `extra` items go into the video's menu.
 pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
     compact_row_scaled(v, thumb_size, 1.0, active, on_click, extra, cx)
