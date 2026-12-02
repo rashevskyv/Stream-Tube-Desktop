@@ -568,6 +568,7 @@ impl Render for HomePage {
             .size_full()
             .flex()
             .flex_col()
+            .on_scroll(|e, _, cx| crate::ui::cards::zoom_grid(e, cx))
             .child(chips.overflow_hidden())
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }

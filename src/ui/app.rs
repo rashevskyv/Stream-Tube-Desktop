@@ -3972,7 +3972,15 @@ impl Render for AppView {
                     .flex_1()
                     .min_h_0()
                     .children(sidebar)
-                    .child(page_area.flex_1().min_w_0().h_full()),
+                    .child({
+                        // empty space left and right of the page (Settings -> Tweaks); the video pages keep the full width
+                        let st = store::settings_snapshot();
+                        let w: f32 = window.viewport_size().width.into();
+                        let (l, r) = if is_watch || is_shorts { (0., 0.) } else { (st.margin_left_pct as f32 / 100. * w, st.margin_right_pct as f32 / 100. * w) };
+                        let room = (w - 640.).max(0.);
+                        let k = if l + r > room && l + r > 0. { room / (l + r) } else { 1. };
+                        div().flex_1().min_w_0().h_full().pl(px(l * k)).pr(px(r * k)).child(page_area.size_full())
+                    }),
             );
             // Shorts keep their own player
             if super::music::on(cx) && !is_shorts {

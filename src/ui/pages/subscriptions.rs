@@ -369,6 +369,7 @@ impl Render for FeedPage {
         let can_load_older = self.profile.is_none()
             && self.account_feed.as_ref().is_some_and(|feed| feed.continuation.is_some());
         div().size_full().flex().flex_col()
+            .on_scroll(|e, _, cx| crate::ui::cards::zoom_grid(e, cx))
             .child(div().flex_none().px_6().pt_4().child(header))
             .child(div().relative().min_h_0().flex_1().child(scroll_viewport("feed-scroll", &self.scroll, body, window, cx)))
             .when(can_load_older, |page| {

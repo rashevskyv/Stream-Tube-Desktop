@@ -288,10 +288,32 @@ fn save_to_watch_later_now(v: &VideoItem, cx: &mut App) {
     }
 }
 
-/// The clock button in a thumbnail's top-left corner, shown while the pointer is
-/// over its card, as on the classic youtube.com: a click saves to Watch later.
+/// Takes the video out of the local Watch later list and, when signed in, YouTube's.
+fn remove_from_watch_later_now(v: &VideoItem, cx: &mut App) {
+    if let Some(wl) = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later") {
+        store::playlist_remove(wl.id, &v.id);
+    }
+    if let Some(session) = crate::api::auth::session_identity() {
+        let id = v.id.clone();
+        cx.spawn(async move |_| {
+            let _ = blocking(move || crate::api::auth::set_account_playlist_saved(&session, "WL", &id, false)).await;
+        })
+        .detach();
+    }
+    toast(cx, t("Removed from Watch later"));
+}
+
+/// The clock button in a thumbnail's top-left corner, as on the classic youtube.com.
+/// It shows while the pointer is over the card and a click saves to Watch later;
+/// once saved it stays on the card, light, and a click takes the video out again.
 fn watch_later_button(v: &VideoItem) -> Stateful<Div> {
+    let saved = store::in_watch_later(&v.id);
     let v = v.clone();
+    let (bg, bg_hover, fg) = if saved {
+        (hsla(0., 0., 1., 0.92), hsla(0., 0., 1., 1.), hsla(0., 0., 0.1, 1.))
+    } else {
+        (hsla(0., 0., 0., 0.75), hsla(0., 0., 0., 0.95), gpui::white())
+    };
     div()
         .id(SharedString::from(format!("wl-{}", v.id)))
         .absolute()
@@ -302,17 +324,21 @@ fn watch_later_button(v: &VideoItem) -> Stateful<Div> {
         .justify_center()
         .size_7()
         .rounded_md()
-        .bg(hsla(0., 0., 0., 0.75))
-        .hover(|s| s.bg(hsla(0., 0., 0., 0.95)))
+        .bg(bg)
+        .hover(move |s| s.bg(bg_hover))
         .cursor_pointer()
-        .invisible()
-        .group_hover("card", |s| s.visible())
-        .child(icon("clock").size_4().text_color(gpui::white()))
-        .tooltip(|window, cx| Tooltip::new(t("Save to Watch later")).build(window, cx))
+        .when(!saved, |d| d.invisible().group_hover("card", |s| s.visible()))
+        .child(icon(if saved { "check" } else { "clock" }).size_4().text_color(fg))
+        .tooltip(move |window, cx| Tooltip::new(t(if saved { "Remove from Watch later" } else { "Save to Watch later" })).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            save_to_watch_later_now(&v, cx);
+            if saved {
+                remove_from_watch_later_now(&v, cx);
+            } else {
+                save_to_watch_later_now(&v, cx);
+            }
+            cx.refresh_windows();
         })
 }
 
@@ -1006,11 +1032,32 @@ pub fn grid_row_gap() -> Pixels {
     })
 }
 
+/// Ctrl + wheel over a video grid makes its cards bigger or smaller (fewer or more
+/// columns); the column count goes back to automatic.
+pub fn zoom_grid(e: &ScrollEvent, cx: &mut App) {
+    if !e.modifiers.control {
+        return;
+    }
+    let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
+    if dy == 0.0 {
+        return;
+    }
+    store::update_settings(|s| {
+        s.grid_columns = 0;
+        let p = s.grid_card_percent;
+        s.grid_card_percent = if dy > 0.0 { p + 10 } else { p.saturating_sub(10) }.clamp(50, 250);
+    });
+    cx.refresh_windows();
+    cx.stop_propagation();
+}
+
 pub fn grid_columns(avail: Pixels, min_card: f32, gap: Pixels) -> (usize, Pixels) {
-    let cfg = store::settings_snapshot().grid_columns as usize;
+    let st = store::settings_snapshot();
+    let cfg = st.grid_columns as usize;
+    let min_card = min_card * st.grid_card_percent as f32 / 100.;
     let gap: f32 = gap.into();
     let w: f32 = avail.into();
-    let cols = if cfg > 0 { cfg } else { (((w + gap) / (min_card + gap)).floor() as usize).clamp(1, 6) };
+    let cols = if cfg > 0 { cfg } else { (((w + gap) / (min_card + gap)).floor() as usize).clamp(1, 12) };
     let card = (w - gap * (cols as f32 - 1.0)) / cols as f32;
     (cols, px(card.floor() - 1.0))
 }

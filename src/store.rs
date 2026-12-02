@@ -26,6 +26,11 @@ pub struct Settings {
     pub up_next_thumbnail_width: u32,
     /// comment text size in percent of normal; Ctrl + wheel over the comments changes it
     pub comment_text_percent: u32,
+    /// video grid card size in percent of normal; Ctrl + wheel over a grid changes it
+    pub grid_card_percent: u32,
+    /// empty space left and right of every page, in percent of the window width
+    pub margin_left_pct: u32,
+    pub margin_right_pct: u32,
     // Region
     pub region: String,
     pub language: String,
@@ -198,6 +203,9 @@ impl Default for Settings {
             grid_columns: 0,
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             comment_text_percent: 100,
+            grid_card_percent: 100,
+            margin_left_pct: 0,
+            margin_right_pct: 0,
             region: "US".into(),
             language: "en".into(),
             original_video_titles: false,
@@ -382,12 +390,18 @@ fn write_settings_file(s: &Settings) -> Result<()> {
 /// Ctrl + wheel over the up-next list sizes its thumbnails anywhere in this range.
 pub const UP_NEXT_THUMBNAIL_WIDTHS: std::ops::RangeInclusive<u32> = 96..=320;
 
+/// Largest left or right page margin, in percent of the window width.
+pub const MAX_MARGIN_PCT: u32 = 40;
+
 fn normalize_settings(s: &mut Settings) {
     // the three named sizes, or anything Ctrl + wheel over the list picked in between
     if !UP_NEXT_THUMBNAIL_WIDTHS.contains(&s.up_next_thumbnail_width) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
     }
     s.comment_text_percent = s.comment_text_percent.clamp(60, 250);
+    s.grid_card_percent = s.grid_card_percent.clamp(50, 250);
+    s.margin_left_pct = s.margin_left_pct.min(MAX_MARGIN_PCT);
+    s.margin_right_pct = s.margin_right_pct.min(MAX_MARGIN_PCT);
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];
     if s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
         s.default_quality = LADDER.iter().copied().filter(|l| *l <= s.default_quality.max(144)).max().unwrap_or(1080);
@@ -1452,6 +1466,21 @@ pub fn playlist_remove(id: i64, video_id: &str) {
         "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
         params![id, video_id],
     );
+}
+
+/// The video is in the local Watch later list.
+pub fn in_watch_later(video_id: &str) -> bool {
+    db().lock()
+        .query_row(
+            "SELECT 1 FROM playlist_items i JOIN playlists p ON p.id=i.playlist_id
+             WHERE p.protected=1 AND p.name='Watch later' AND i.video_id=?1",
+            [video_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 pub fn playlist_contains(id: i64, video_id: &str) -> bool {
