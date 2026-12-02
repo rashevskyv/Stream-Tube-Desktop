@@ -8,12 +8,12 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const REPO: &str = "Avaneesh-Inamdar/Stream-Tube-Desktop";
+const REPO: &str = "rashevskyv/Stream-Tube-Desktop";
 /// Where release files may come from. The project is moving to the StreamTubeProject
 /// organization; once it has, GitHub serves the files from there, so versions from
 /// before the move have to accept both places to keep updating.
 const RELEASE_REPOS: [&str; 2] = [REPO, "StreamTubeProject/Stream-Tube-Desktop"];
-pub const RELEASES_PAGE: &str = "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases";
+pub const RELEASES_PAGE: &str = "https://github.com/rashevskyv/Stream-Tube-Desktop/releases";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -68,6 +68,9 @@ fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
     let pre = pre.to_ascii_lowercase();
     let stage = if pre.is_empty() {
         9
+    } else if pre.starts_with("dk") {
+        // fork builds ("1.0.3-dk.2") rank above the plain upstream release they are based on
+        10
     } else if pre.starts_with("rc") {
         3
     } else if pre.starts_with("beta") {
@@ -353,6 +356,9 @@ mod tests {
         assert!(is_newer("v0.2.0-alpha", "0.1.0"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0-alpha"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0"));
+        assert!(is_newer("v1.0.3-dk.1", "1.0.3"));
+        assert!(is_newer("v1.0.3-dk.2", "1.0.3-dk.1"));
+        assert!(is_newer("v1.0.4", "1.0.3-dk.9"));
     }
 
     #[test]

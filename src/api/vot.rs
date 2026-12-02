@@ -22,6 +22,9 @@ const AUDIO_PROXY: &str = "/video-translation/audio-proxy/";
 /// The upload chunk size the userscript uses.
 const CHUNK: u64 = 4 * 1024 * 1024;
 
+/// The languages Yandex voices translations in: code and English name.
+pub const LANGUAGES: &[(&str, &str)] = &[("ru", "Russian"), ("en", "English"), ("kk", "Kazakh")];
+
 pub enum Poll {
     /// the translated audio's URL
     Ready(String),
@@ -29,47 +32,74 @@ pub enum Poll {
     Wait(u64),
 }
 
+/// The translation status in Yandex's reply (field 4).
+mod status {
+    pub const FINISHED: u64 = 1;
+    pub const WAITING: u64 = 2;
+    pub const LONG_WAITING: u64 = 3;
+    /// the first part only: the rest comes later, the URL stays the same
+    pub const PART_READY: u64 = 5;
+    /// Yandex can't fetch YouTube's audio itself and asks for it
+    pub const AUDIO_REQUESTED: u64 = 6;
+    pub const SIGN_IN_REQUIRED: u64 = 7;
+}
+
+/// Seconds to wait when Yandex doesn't say how long.
+const DEFAULT_WAIT: u64 = 10;
+/// Yandex's suggested wait is kept in this range: not too often, not too long.
+const MIN_WAIT: u64 = 3;
+const MAX_WAIT: u64 = 30;
+/// Seconds to wait after sending the audio, before asking again.
+const WAIT_AFTER_UPLOAD: u64 = 5;
+
 /// One step of translating a video into `to`: call it again after a `Wait`.
 /// `first` is true only for a video's first request.
 pub fn translate(info: &StreamInfo, to: &str, first: bool) -> Result<Poll> {
     let url = format!("https://youtu.be/{}", info.id);
-    let from = source_lang(info);
+    let r = decode(&signed("/video-translation/translate", &translate_request(info, &url, to, first), false)?);
+    match r.int(4).unwrap_or(0) {
+        status::FINISHED | status::PART_READY => {
+            let audio = r.str(1).ok_or_else(|| anyhow!("no audio link in the reply"))?;
+            Ok(Poll::Ready(audio.replacen(AUDIO_SOURCE, &format!("{WORKER}{AUDIO_PROXY}"), 1)))
+        }
+        status::WAITING | status::LONG_WAITING => Ok(Poll::Wait(r.int(5).unwrap_or(DEFAULT_WAIT).clamp(MIN_WAIT, MAX_WAIT))),
+        // send the audio, as the userscript does
+        status::AUDIO_REQUESTED => {
+            upload_audio_once(info, &url, &r.str(7).unwrap_or_default())?;
+            Ok(Poll::Wait(WAIT_AFTER_UPLOAD))
+        }
+        status::SIGN_IN_REQUIRED => bail!("Yandex wants a signed-in account for this video"),
+        _ => bail!("{}", r.str(9).unwrap_or_else(|| "Yandex couldn't translate this video".into())),
+    }
+}
+
+/// The protobuf body of a translate request.
+fn translate_request(info: &StreamInfo, url: &str, to: &str, first: bool) -> Vec<u8> {
     let mut body = Vec::new();
-    put_str(&mut body, 3, &url);
+    put_str(&mut body, 3, url);
     put_int(&mut body, 5, first as u64);
-    put_f64(&mut body, 6, info.length_secs.max(1) as f64);
-    put_int(&mut body, 7, 1);
-    put_str(&mut body, 8, &from);
+    put_f64(&mut body, 6, info.length_secs.max(1) as f64); // duration
+    put_int(&mut body, 7, 1); // 7, 15 and 16: fixed values the userscript sends
+    put_str(&mut body, 8, &source_lang(info));
     put_str(&mut body, 14, to);
     put_int(&mut body, 15, 1);
     put_int(&mut body, 16, 2);
     put_str(&mut body, 19, &info.title);
-    let r = decode(&signed("/video-translation/translate", &body, false)?);
-    let status = r.int(4).unwrap_or(0);
-    let wait = r.int(5).unwrap_or(10).clamp(3, 30);
-    match status {
-        // 1 finished, 5 the first part only (the rest comes later; the URL stays the same)
-        1 | 5 => {
-            let audio = r.str(1).ok_or_else(|| anyhow!("no audio link in the reply"))?;
-            Ok(Poll::Ready(audio.replacen(AUDIO_SOURCE, &format!("{WORKER}{AUDIO_PROXY}"), 1)))
+    body
+}
+
+/// Uploads the audio for translation `id` unless an earlier step already did;
+/// a failed upload is tried again next time.
+fn upload_audio_once(info: &StreamInfo, url: &str, id: &str) -> Result<()> {
+    static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let fresh = SENT.lock().get_or_insert_with(HashSet::new).insert(id.to_string());
+    if fresh {
+        if let Err(e) = upload_audio(info, url, id) {
+            SENT.lock().get_or_insert_with(HashSet::new).remove(id);
+            return Err(e);
         }
-        2 | 3 => Ok(Poll::Wait(wait)),
-        // Yandex can't fetch YouTube's audio itself: send it, as the userscript does
-        6 => {
-            let id = r.str(7).unwrap_or_default();
-            static SENT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-            let fresh = SENT.lock().get_or_insert_with(HashSet::new).insert(id.clone());
-            if fresh {
-                if let Err(e) = upload_audio(info, &url, &id) {
-                    SENT.lock().get_or_insert_with(HashSet::new).remove(&id);
-                    return Err(e);
-                }
-            }
-            Ok(Poll::Wait(5))
-        }
-        7 => bail!("Yandex wants a signed-in account for this video"),
-        _ => bail!("{}", r.str(9).unwrap_or_else(|| "Yandex couldn't translate this video".into())),
     }
+    Ok(())
 }
 
 /// True when the video has no way to be heard in the user's language: the original
@@ -90,20 +120,24 @@ fn source_lang(info: &StreamInfo) -> String {
     tag.split(['-', '_', '.']).next().unwrap_or("en").to_lowercase()
 }
 
+/// The smallest audio stream of known size, in the original language when there is one.
+fn smallest_original_audio(info: &StreamInfo) -> Result<&StreamFormat> {
+    let sized = || info.audio.iter().filter(|a| a.content_length.is_some());
+    sized()
+        .filter(|a| a.audio_default || a.audio_language.is_none())
+        .min_by_key(|a| a.content_length)
+        .or_else(|| sized().min_by_key(|a| a.content_length))
+        .ok_or_else(|| anyhow!("no audio stream to send to Yandex"))
+}
+
 /// Downloads the smallest original-language audio stream and uploads it in chunks.
 fn upload_audio(info: &StreamInfo, url: &str, translation_id: &str) -> Result<()> {
-    let audio: &StreamFormat = info
-        .audio
-        .iter()
-        .filter(|a| a.content_length.is_some() && (a.audio_default || a.audio_language.is_none()))
-        .min_by_key(|a| a.content_length)
-        .or_else(|| info.audio.iter().filter(|a| a.content_length.is_some()).min_by_key(|a| a.content_length))
-        .ok_or_else(|| anyhow!("no audio stream to send to Yandex"))?;
+    let audio = smallest_original_audio(info)?;
     let len = audio.content_length.unwrap_or(0);
     let parts = len.div_ceil(CHUNK).max(1);
     let file_id = format!("random-web_abr-{:032x}", rand::random::<u128>());
     for i in 0..parts {
-        let (start, end) = (i * CHUNK, ((i + 1) * CHUNK).min(len) - 1);
+        let (start, end) = (i * CHUNK, ((i + 1) * CHUNK).min(len).saturating_sub(1));
         let mut resp = crate::player::proxy::agent(&audio.url)
             .get(&audio.url)
             .header("User-Agent", crate::api::http::BROWSER_UA)
@@ -113,23 +147,28 @@ fn upload_audio(info: &StreamInfo, url: &str, translation_id: &str) -> Result<()
             bail!("YouTube audio HTTP {}", resp.status());
         }
         let data = resp.body_mut().with_config().limit(CHUNK + 1024).read_to_vec()?;
-        let mut buffer = Vec::new();
-        put_int(&mut buffer, 1, i);
-        put_bytes(&mut buffer, 2, &data);
-        let mut part = Vec::new();
-        put_bytes(&mut part, 1, &buffer);
-        if i + 1 == parts {
-            put_int(&mut part, 2, parts);
-        }
-        put_str(&mut part, 3, &file_id);
-        put_int(&mut part, 4, 1);
-        let mut body = Vec::new();
-        put_str(&mut body, 1, translation_id);
-        put_str(&mut body, 2, url);
-        put_bytes(&mut body, 4, &part);
-        signed("/video-translation/audio", &body, true)?;
+        signed("/video-translation/audio", &audio_part_request(translation_id, url, &file_id, i, parts, &data), true)?;
     }
     Ok(())
+}
+
+/// The protobuf body that uploads chunk `i` of `parts`; only the last one carries the count.
+fn audio_part_request(translation_id: &str, url: &str, file_id: &str, i: u64, parts: u64, data: &[u8]) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    put_int(&mut buffer, 1, i);
+    put_bytes(&mut buffer, 2, data);
+    let mut part = Vec::new();
+    put_bytes(&mut part, 1, &buffer);
+    if i + 1 == parts {
+        put_int(&mut part, 2, parts);
+    }
+    put_str(&mut part, 3, file_id);
+    put_int(&mut part, 4, 1);
+    let mut body = Vec::new();
+    put_str(&mut body, 1, translation_id);
+    put_str(&mut body, 2, url);
+    put_bytes(&mut body, 4, &part);
+    body
 }
 
 // ───────────────────────── requests ─────────────────────────

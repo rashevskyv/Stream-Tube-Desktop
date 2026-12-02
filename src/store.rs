@@ -145,20 +145,22 @@ pub struct Settings {
     pub hover_preview: bool,
     /// show archived annotations (notes and links YouTube removed in 2019)
     pub annotations: bool,
-    /// voice-over translation: translate every video, the language ("ru", "en", "kk")
-    /// and the original track's volume under it, 0–100
     /// drop the picture (keep the sound) while the app window isn't the active one
     pub audio_only_unfocused: bool,
     /// music videos play at 1x whatever the default or channel speed is
     pub music_normal_speed: bool,
+    /// voice-over translation for every video
     pub vot_auto: bool,
-    /// only when the video has no audio track in `dub_lang` (or the original isn't in it)
+    /// voice-over translation only when the video has no audio track in `dub_lang`
+    /// (or the original isn't in it)
     pub vot_fallback: bool,
     /// audio track language to play when the video has one ("" = off), e.g. "uk"
     pub dub_lang: String,
     /// the dub to try when there is none in `dub_lang` ("" = none), e.g. "ru"
     pub dub_lang2: String,
+    /// the voice-over translation's language ("ru", "en", "kk")
     pub vot_lang: String,
+    /// the original track's volume under the voice-over translation, 0–100
     pub vot_original_volume: u32,
     /// crop or zoom of the picture, a value of `player::aspect::MODES` ("original", "auto", "21:9"...)
     pub aspect_mode: String,
@@ -374,9 +376,12 @@ fn write_settings_file(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// Ctrl + wheel over the up-next list sizes its thumbnails anywhere in this range.
+pub const UP_NEXT_THUMBNAIL_WIDTHS: std::ops::RangeInclusive<u32> = 96..=320;
+
 fn normalize_settings(s: &mut Settings) {
     // the three named sizes, or anything Ctrl + wheel over the list picked in between
-    if !(96..=320).contains(&s.up_next_thumbnail_width) {
+    if !UP_NEXT_THUMBNAIL_WIDTHS.contains(&s.up_next_thumbnail_width) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
     }
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];

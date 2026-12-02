@@ -39,16 +39,9 @@ pub enum KeyboardFeedback {
     Seek(f64),
 }
 
-/// The voice-over translation's state for the current video.
-#[derive(Clone, PartialEq)]
-pub enum Vot {
-    Off,
-    /// asked for; Yandex said to come back in this many seconds
-    Working(Option<u64>),
-    /// playing, from this audio URL
-    On(String),
-    Failed(String),
-}
+mod auto_quality;
+mod vot;
+pub use vot::Vot;
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const BACK_CACHE_SIZE: &str = "12MiB";
@@ -129,13 +122,7 @@ pub struct Player {
     load_serial: u64,
     /// bumps with every translation on/off, so an old poll loop stops
     vot_gen: u64,
-    /// Auto quality: the tallest picture it allows right now (0 = no limit), and its bookkeeping
-    auto_cap: u32,
-    auto_checked: std::time::Instant,
-    auto_switched: std::time::Instant,
-    auto_no_up_until: std::time::Instant,
-    /// smoothed download speed seen while the cache was filling, bytes/s
-    net_est: f64,
+    auto: auto_quality::AutoQuality,
     last_progress_save: f64,
     history_report: Option<crate::api::web::PlaybackReport>,
     pub storyboard: Option<Storyboard>,
@@ -287,11 +274,7 @@ impl Player {
             loop_video: s.loop_video,
             load_serial: 0,
             vot_gen: 0,
-            auto_cap: 0,
-            auto_checked: std::time::Instant::now(),
-            auto_switched: std::time::Instant::now(),
-            auto_no_up_until: std::time::Instant::now(),
-            net_est: 0.0,
+            auto: Default::default(),
             history_report: None,
             last_progress_save: 0.0,
             storyboard: None,
@@ -1101,9 +1084,7 @@ impl Player {
         self.heatmap.clear();
         self.annotations = Arc::new(Vec::new());
         self.vot = Vot::Off;
-        // a new video starts Auto at full quality again
-        self.auto_cap = 0;
-        self.net_est = 0.0;
+        self.auto.reset();
         self.ambient = None;
         self.auto_crop = Default::default();
         self.channel_id = video.channel_id.clone();
@@ -1204,12 +1185,7 @@ impl Player {
                         let speed = if s.music_normal_speed && p.streams.as_ref().is_some_and(|i| i.is_music) { 1.0 } else { speed };
                         p.speed = speed;
                         p.load_current(resume, false, cx);
-                        let want_vot = p.streams.as_ref().is_some_and(|i| {
-                            !i.is_live && (s.vot_auto || (s.vot_fallback && crate::api::vot::lacks_dub(i, &streams::dub_prefs(&s), &s.vot_lang)))
-                        });
-                        if want_vot {
-                            p.toggle_vot(cx);
-                        }
+                        p.auto_start_vot(&s, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -1221,128 +1197,6 @@ impl Player {
             });
         })
         .detach();
-    }
-
-    /// Picks the translation language and starts (or restarts) the translation in it.
-    pub fn start_vot(&mut self, lang: &str, cx: &mut Context<Self>) {
-        store::update_settings(|s| s.vot_lang = lang.to_string());
-        if matches!(self.vot, Vot::Working(_) | Vot::On(_)) {
-            self.toggle_vot(cx); // off first; the old poll loop stops on its own
-        }
-        self.toggle_vot(cx);
-    }
-
-    pub fn vot_active(&self) -> bool {
-        matches!(self.vot, Vot::Working(_) | Vot::On(_))
-    }
-
-    /// Turns the voice-over translation on (asking Yandex for it) or off.
-    pub fn toggle_vot(&mut self, cx: &mut Context<Self>) {
-        self.vot_gen += 1;
-        let round = self.vot_gen;
-        if matches!(self.vot, Vot::Working(_) | Vot::On(_)) {
-            self.vot = Vot::Off;
-            self.apply_vot_mix();
-            cx.notify();
-            return;
-        }
-        let Some(info) = self.streams.clone() else { return };
-        let serial = self.load_serial;
-        let lang = store::settings_snapshot().vot_lang.clone();
-        self.vot = Vot::Working(None);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let mut first = true;
-            loop {
-                let (info2, lang2) = (info.clone(), lang.clone());
-                let step = blocking(move || crate::api::vot::translate(&info2, &lang2, first)).await;
-                first = false;
-                let wait = match step {
-                    Ok(crate::api::vot::Poll::Wait(s)) => s,
-                    Ok(crate::api::vot::Poll::Ready(url)) => {
-                        let _ = this.update(cx, |p, cx| {
-                            if p.load_serial == serial && p.vot_gen == round && matches!(p.vot, Vot::Working(_)) {
-                                p.vot = Vot::On(url);
-                                p.apply_vot_mix();
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = this.update(cx, |p, cx| {
-                            if p.load_serial == serial && p.vot_gen == round && matches!(p.vot, Vot::Working(_)) {
-                                p.vot = Vot::Failed(e.to_string());
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                };
-                let going = this
-                    .update(cx, |p, cx| {
-                        let going = p.load_serial == serial && p.vot_gen == round && matches!(p.vot, Vot::Working(_));
-                        if going {
-                            p.vot = Vot::Working(Some(wait));
-                            cx.notify();
-                        }
-                        going
-                    })
-                    .unwrap_or(false);
-                if !going {
-                    return;
-                }
-                cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
-            }
-        })
-        .detach();
-    }
-
-    /// Mixes the translation over the quieted original (mpv plays one audio track
-    /// at a time, so both go through `lavfi-complex`), or takes it out again.
-    fn apply_vot_mix(&self) {
-        let Some(mpv) = self.mpv.clone() else { return };
-        if self.loading {
-            return; // FileLoaded applies it
-        }
-        let url = match &self.vot {
-            Vot::On(url) => Some(url.clone()),
-            _ => None,
-        };
-        let original = store::settings_snapshot().vot_original_volume.min(100) as f64 / 100.0;
-        // audio-add waits on the network: keep it off the UI thread
-        std::thread::spawn(move || {
-            let external = |mpv: &super::mpv::Mpv| -> Vec<String> {
-                let count = mpv.get_string("track-list/count").and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
-                (0..count)
-                    .filter(|i| {
-                        mpv.get_string(&format!("track-list/{i}/type")).as_deref() == Some("audio")
-                            && mpv.get_string(&format!("track-list/{i}/external")).as_deref() == Some("yes")
-                    })
-                    .filter_map(|i| mpv.get_string(&format!("track-list/{i}/id")))
-                    .collect()
-            };
-            mpv.set("lavfi-complex", "");
-            for id in external(&mpv) {
-                let _ = mpv.command_sync(&["audio-remove", &id]);
-            }
-            let Some(url) = url else { return };
-            let Some(aid) = mpv.get_string("aid").filter(|a| a.parse::<u32>().is_ok()) else { return };
-            let path = mpv.get_string("path");
-            if mpv.command_sync(&["audio-add", &url, "auto", "Translation"]).is_err() {
-                return;
-            }
-            let Some(tid) = external(&mpv).pop() else { return };
-            if mpv.get_string("path") != path {
-                // another video loaded while audio-add waited on the network
-                let _ = mpv.command_sync(&["audio-remove", &tid]);
-                return;
-            }
-            mpv.set(
-                "lavfi-complex",
-                &format!("[aid{aid}]volume={original}[a0];[aid{tid}]volume=1[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0[ao]"),
-            );
-        });
     }
 
     /// Fetches the current video's archived annotations (most videos have none).
@@ -1428,52 +1282,6 @@ impl Player {
     }
 
     /// (Re)loads current streams into mpv with current quality/audio settings.
-    /// Auto quality: drops a step when the cache is running dry faster than it fills,
-    /// goes back up when a lot is buffered and the connection has room for the next step.
-    fn auto_quality_tick(&mut self, cx: &mut Context<Self>) {
-        use std::time::{Duration, Instant};
-        if self.quality != 0 || self.loading || self.paused || self.seeking || self.audio_only || self.auto_checked.elapsed() < Duration::from_secs(3) {
-            return;
-        }
-        let Some(info) = self.streams.clone() else { return };
-        let Some(mpv) = self.mpv.clone() else { return };
-        if info.is_live || info.hls_only {
-            return;
-        }
-        self.auto_checked = Instant::now();
-        let dl = mpv.get_f64("cache-speed").unwrap_or(0.0); // bytes/s
-        if dl > 50_000.0 {
-            self.net_est = if self.net_est == 0.0 { dl } else { 0.6 * self.net_est + 0.4 * dl };
-        }
-        let ahead = (self.cache_time - self.time).max(0.0);
-        let heights = self.available_qualities(); // tallest first
-        let cur = self.current_height();
-        let Some(idx) = heights.iter().position(|&h| h == cur) else { return };
-        // bytes/s the picture at `h` (plus audio) needs at the current playback speed
-        let need = |h: u32| (info.video.iter().filter(|f| streams::fmt_class(f) == h).map(|f| f.bitrate as f64).fold(0.0, f64::max) + 160_000.0) / 8.0 * self.speed;
-        let now = Instant::now();
-        let starving = self.buffering || (ahead < 6.0 && dl > 0.0 && dl < need(cur) * 1.2);
-        let target = if starving && idx + 1 < heights.len() && self.auto_switched.elapsed() > Duration::from_secs(10) {
-            self.auto_no_up_until = now + Duration::from_secs(90);
-            Some(heights[idx + 1])
-        } else if idx > 0
-            && ahead >= 25.0
-            && now >= self.auto_no_up_until
-            && self.auto_switched.elapsed() > Duration::from_secs(45)
-            && self.net_est > need(heights[idx - 1]) * 1.8
-        {
-            Some(heights[idx - 1])
-        } else {
-            None
-        };
-        if let Some(h) = target {
-            self.auto_cap = h;
-            self.auto_switched = now;
-            let t = self.time;
-            self.load_current(Some(t), true, cx);
-        }
-    }
-
     fn load_current(&mut self, start: Option<f64>, keep_pause: bool, cx: &mut Context<Self>) {
         // mpv restores file-local options when the previous file closes.
         self.seek_cache_target = None;
@@ -1489,8 +1297,7 @@ impl Player {
         }
         self.hold_picture = Some(mpv.presented_frames());
         let s = store::settings_snapshot();
-        // Auto (0) plays the best picture the connection has been keeping up with
-        let quality = if self.quality == 0 { self.auto_cap } else { self.quality };
+        let quality = self.quality_to_load();
         let is_short = self.video.as_ref().is_some_and(|v| v.is_short) && !info.is_live;
         let selection = streams::playback_stream(
             &info,

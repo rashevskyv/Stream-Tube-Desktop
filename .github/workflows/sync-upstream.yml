@@ -1,0 +1,103 @@
+name: Sync upstream and release
+
+# Keeps this fork's `dev` branch (upstream + our patches) current and releases it.
+#
+#   1. merges upstream/main into dev (a conflict stops the run and opens an issue)
+#   2. if anything changed since the last fork release, sets the version to
+#      <upstream version>-dk.<N>, commits, tags it and starts release.yml
+#   3. release.yml builds Windows + Linux and publishes the release;
+#      the in-app updater (src/updater.rs) then offers it.
+#
+# Scheduled workflows run only from the default branch: set `dev` as the default
+# branch of the fork (Settings -> Branches). Optional secret SYNC_TOKEN (a PAT with
+# repo + workflow scopes) is needed only when upstream changes files in .github/workflows.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Release even if nothing changed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
+          git fetch upstream main --tags --no-recurse-submodules
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+
+      - name: Report merge conflict
+        if: steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --title "Upstream merge conflict" \
+            --body "Merging upstream/main into dev failed. Merge it by hand: git fetch upstream && git merge upstream/main" \
+            || true
+          echo "::error::merge conflict with upstream"
+          exit 1
+
+      - name: Decide version
+        id: ver
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          base=$(git show upstream/main:Cargo.toml | grep -m1 '^version' | cut -d'"' -f2)
+          last=$(git tag --list "v*-dk.*" --sort=-v:refname | head -n1)
+          changed=true
+          if [ -n "$last" ] && git diff --quiet "$last" HEAD -- . ':!Cargo.toml' ':!Cargo.lock'; then
+            changed=false
+          fi
+          if [ "$FORCE" = "true" ]; then changed=true; fi
+          n=$(git tag --list "v${base}-dk.*" | wc -l)
+          version="${base}-dk.$((n + 1))"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "base=$last changed=$changed next=$version"
+
+      - name: Bump version, tag and push
+        if: steps.ver.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo metadata --format-version 1 > /dev/null   # refreshes Cargo.lock
+          git commit -am "Release $VERSION" || true
+          git tag "v$VERSION"
+          git push origin dev "v$VERSION"
+
+      - name: Start the release build
+        if: steps.ver.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: gh workflow run release.yml --ref "v$VERSION"

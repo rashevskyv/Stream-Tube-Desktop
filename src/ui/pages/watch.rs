@@ -13,6 +13,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod extras;
+
 /// Live chat of a running stream, polled while the page is open.
 struct LiveChat {
     messages: Vec<ChatMessage>,
@@ -801,22 +803,7 @@ impl WatchPage {
                                     ),
                             )
                             .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx)))
-                            .child(
-                                // views and how long ago, from the card that opened the video when there is one
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .text_xs()
-                                    .text_color(p.text2)
-                                    .when(!s.hide_view_counts && !w.views_text.is_empty(), |d| d.child(w.views_text.clone()))
-                                    .child(
-                                        w.published_ts
-                                            .or(video_item.published_ts)
-                                            .or_else(|| video_item.published_text.as_deref().and_then(crate::api::json::parse_relative_time))
-                                            .map(crate::api::json::relative_from_ts)
-                                            .unwrap_or_else(|| w.date_text.clone()),
-                                    ),
-                            ),
+                            .child(extras::views_and_age(w, &video_item, s.hide_view_counts, p.text2)),
                     )
                     .child(
                         div()
@@ -1902,20 +1889,7 @@ impl WatchPage {
         if self.related_more_loading {
             col = col.child(spinner(cx));
         }
-        // Ctrl + wheel over the list resizes the thumbnails
-        col.on_scroll_wheel(cx.listener(|_, e: &ScrollWheelEvent, _, cx| {
-            if !e.modifiers.control {
-                return;
-            }
-            let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
-            if dy != 0.0 {
-                let step = if dy > 0.0 { 12 } else { -12 };
-                store::update_settings(|s| s.up_next_thumbnail_width = (s.up_next_thumbnail_width as i32 + step).clamp(96, 320) as u32);
-                cx.notify();
-            }
-            cx.stop_propagation();
-        }))
-        .into_any_element()
+        col.on_scroll(cx.listener(Self::zoom_up_next)).into_any_element()
     }
 }
 

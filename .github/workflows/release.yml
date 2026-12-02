@@ -102,6 +102,9 @@ jobs:
               --title "Stream Tube $VERSION" --generate-notes
           fi
 
+          # fork builds ("-dk." versions) are published at once so the in-app updater sees them
+          case "$VERSION" in *-dk.*) gh release edit "$TAG" --draft=false --latest=false ;; esac
+
           {
             echo "### Draft release $TAG is ready"
             echo
