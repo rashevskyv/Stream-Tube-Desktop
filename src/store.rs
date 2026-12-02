@@ -24,6 +24,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     pub grid_columns: u32,
     pub up_next_thumbnail_width: u32,
+    /// comment text size in percent of normal; Ctrl + wheel over the comments changes it
+    pub comment_text_percent: u32,
     // Region
     pub region: String,
     pub language: String,
@@ -195,6 +197,7 @@ impl Default for Settings {
             minimize_to_tray: false,
             grid_columns: 0,
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
+            comment_text_percent: 100,
             region: "US".into(),
             language: "en".into(),
             original_video_titles: false,
@@ -384,6 +387,7 @@ fn normalize_settings(s: &mut Settings) {
     if !UP_NEXT_THUMBNAIL_WIDTHS.contains(&s.up_next_thumbnail_width) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
     }
+    s.comment_text_percent = s.comment_text_percent.clamp(60, 250);
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];
     if s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
         s.default_quality = LADDER.iter().copied().filter(|l| *l <= s.default_quality.max(144)).max().unwrap_or(1080);

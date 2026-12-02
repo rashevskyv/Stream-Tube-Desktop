@@ -65,6 +65,8 @@ pub struct WatchPage {
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
     related_more_loading: bool,
     scroll: ScrollHandle,
+    /// the side column (up next, queue, chat) scrolls on its own beside the video
+    side_scroll: ScrollHandle,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
     /// new page, so its scroll position isn't kept)
@@ -175,6 +177,7 @@ impl WatchPage {
             replies: HashMap::new(),
             related_more_loading: false,
             scroll: ScrollHandle::new(),
+            side_scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
             queue_scrolled_to,
@@ -476,6 +479,9 @@ impl WatchPage {
                             if p.video.as_ref().map(|v| v.id == full.id).unwrap_or(false) {
                                 if is_music && s.music_normal_speed {
                                     p.set_speed_unsaved(1.0);
+                                }
+                                if is_music {
+                                    p.stop_vot(cx); // no voice-over on music, in case it auto-started
                                 }
                                 p.chapters = chapters;
                                 p.heatmap = heatmap;
@@ -1115,6 +1121,7 @@ impl WatchPage {
     /// `thread`: draw the thread line down from the avatar (replies hang below).
     fn render_comment_t(&mut self, c: &Comment, is_reply: bool, thread: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
+        let cs = store::settings_snapshot().comment_text_percent as f32 / 100.;
         let cid = c.id.clone();
         let token = c.replies_token.clone();
         let replies = self.replies.get(&c.id);
@@ -1147,7 +1154,7 @@ impl WatchPage {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("ca-{}", c.id)))
-                                    .text_xs()
+                                    .text_size(px(12. * cs))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .when(c.is_creator, |d| d.px_2().rounded_full().bg(p.hover))
@@ -1163,15 +1170,15 @@ impl WatchPage {
                                     }),
                             )
                             .when(c.is_verified, |d| d.child(icon("badge-check").size_3().text_color(p.text2)))
-                            .child(div().text_xs().text_color(p.text2).child(c.published.clone())),
+                            .child(div().text_size(px(12. * cs)).text_color(p.text2).child(c.published.clone())),
                     )
-                    .child(div().text_sm().text_color(p.text).child(comment_body(format!("ct-{}", c.id), c, cx)))
+                    .child(div().text_size(px(14. * cs)).text_color(p.text).child(comment_body(format!("ct-{}", c.id), c, cx)))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_4()
-                            .text_xs()
+                            .text_size(px(12. * cs))
                             .text_color(p.text2)
                             .child({
                                 let can_react = self.comment_account().is_some()
@@ -1395,7 +1402,7 @@ impl WatchPage {
         if data.continuation.is_some() && self.comments_more_loading {
             col = col.child(spinner(cx));
         }
-        col.into_any_element()
+        col.on_scroll(cx.listener(Self::zoom_comments)).into_any_element()
     }
 
     /// YouTube's "In this video" panel: every chapter, the one playing marked,
@@ -1812,6 +1819,8 @@ impl WatchPage {
         let autoplay = s.autoplay_next;
         let width = s.up_next_thumbnail_width;
         let thumb_size = size(px(width as f32), px((width * 9 / 16) as f32));
+        // the text grows with the thumbnails (168 px is the normal size)
+        let text_scale = width as f32 / 168.;
         let mut col = div().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -1849,7 +1858,7 @@ impl WatchPage {
             match it {
                 Item::Video(v) if store::is_filtered(v, &s) => {}
                 Item::Video(v) if v.is_short => shorts.push(v.clone()),
-                Item::Video(v) => col = col.child(compact_row(v, thumb_size, false, None, Vec::new(), cx)),
+                Item::Video(v) => col = col.child(crate::ui::cards::compact_row_scaled(v, thumb_size, text_scale, false, None, Vec::new(), cx)),
                 Item::Playlist(pl) => {
                     let id = pl.id.clone();
                     col = col.child(
@@ -1900,7 +1909,9 @@ impl Render for WatchPage {
         let ui = *cx.global::<UiState>();
         let settings = store::settings_snapshot();
         let theater = settings.theater_mode;
-        // infinite scroll: comments, then related
+        // infinite scroll: comments at the end of the page, related at the end of the side column
+        // (or of the page too, when the layout has one column)
+        let split = !theater && ui.viewport.width - px(48.) > px(1000.);
         if near_bottom(&self.scroll, 600.0) {
             if let Some(Load::Ready(c)) = &self.comments {
                 if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
@@ -1909,6 +1920,8 @@ impl Render for WatchPage {
                     cx.defer_in_entity(move |this, cx| this.load_comments(t, true, cx));
                 }
             }
+        }
+        if near_bottom(if split { &self.side_scroll } else { &self.scroll }, 600.0) {
             let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
             if has_rel && !self.related_more_loading {
                 self.related_more_loading = true;
@@ -1924,7 +1937,8 @@ impl Render for WatchPage {
         let vp = ui.viewport;
         let avail = vp.width - px(48.);
         // the text beside each thumbnail keeps its 234 px when Ctrl + wheel makes thumbnails bigger
-        let side_w = px(234. + settings.up_next_thumbnail_width as f32);
+        let thumb_w = settings.up_next_thumbnail_width as f32;
+        let side_w = px(thumb_w + 234. * thumb_w / 168.);
         let two_col = avail > px(1000.);
         // the main column grows with the window, as long as the player still fits
         // below the top bar with the start of the title showing (#230)
@@ -2000,6 +2014,22 @@ impl Render for WatchPage {
                         .child(div().pt_3().child(secondary)),
                 )
                 .into_any_element();
+        } else if two_col {
+            // the video and the side column scroll apart; the main one is drawn last
+            // so the keyboard scrolls it
+            let side = div()
+                .relative()
+                .h_full()
+                .w(side_w)
+                .flex_none()
+                .child(page_scroll("watch-side-scroll", &self.side_scroll).child(div().pt_6().pb_24().child(secondary)));
+            let main = div()
+                .relative()
+                .h_full()
+                .w(primary_w)
+                .flex_none()
+                .child(page_scroll("watch-scroll", &self.scroll).child(div().pt_6().pb_24().flex().flex_col().child(player_box).child(primary_info)));
+            return div().size_full().flex().flex_row_reverse().justify_center().gap_6().px_6().child(side).child(main).into_any_element();
         } else {
             div()
                 .flex()
@@ -2008,7 +2038,7 @@ impl Render for WatchPage {
                 .px_6()
                 .pt_6()
                 .pb_24()
-                .when(!two_col, |d| d.flex_col())
+                .flex_col()
                 .child(div().flex().flex_col().w(primary_w).flex_none().child(player_box).child(primary_info))
                 .child(secondary)
         };

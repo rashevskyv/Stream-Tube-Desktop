@@ -27,7 +27,7 @@ impl Player {
     /// Turns the translation on as a video starts, when the settings ask for it.
     pub(super) fn auto_start_vot(&mut self, s: &Settings, cx: &mut Context<Self>) {
         let wanted = self.streams.as_ref().is_some_and(|i| {
-            !i.is_live && (s.vot_auto || (s.vot_fallback && yandex::lacks_dub(i, &dub::dub_prefs(s), &s.vot_lang)))
+            !i.is_live && !i.is_music && (s.vot_auto || (s.vot_fallback && yandex::lacks_dub(i, &dub::dub_prefs(s), &s.vot_lang)))
         });
         if wanted {
             self.toggle_vot(cx);
@@ -130,7 +130,13 @@ fn mix_translation(mpv: &Mpv, url: Option<String>, original: f64) {
     for id in external_audio_tracks(mpv) {
         let _ = mpv.command_sync(&["audio-remove", &id]);
     }
-    let Some(url) = url else { return };
+    let Some(url) = url else {
+        // with lavfi-complex gone mpv can be left with no audio track selected
+        if !mpv.get_string("aid").is_some_and(|a| a.parse::<u32>().is_ok()) {
+            mpv.set("aid", "auto");
+        }
+        return;
+    };
     let Some(aid) = mpv.get_string("aid").filter(|a| a.parse::<u32>().is_ok()) else { return };
     let path = mpv.get_string("path");
     if mpv.command_sync(&["audio-add", &url, "auto", "Translation"]).is_err() {

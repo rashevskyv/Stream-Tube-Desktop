@@ -50,4 +50,20 @@ impl WatchPage {
         }
         cx.stop_propagation();
     }
+
+    /// Ctrl + wheel over the comments resizes their text; a plain wheel scrolls the page.
+    pub(super) fn zoom_comments(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !e.modifiers.control {
+            return;
+        }
+        let dy: f32 = e.delta.pixel_delta(px(WHEEL_LINE_HEIGHT)).y.into();
+        if dy != 0.0 {
+            store::update_settings(|s| {
+                let p = s.comment_text_percent;
+                s.comment_text_percent = if dy > 0.0 { p + 10 } else { p.saturating_sub(10) }.clamp(60, 250);
+            });
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
 }

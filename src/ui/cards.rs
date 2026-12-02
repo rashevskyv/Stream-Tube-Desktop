@@ -678,6 +678,11 @@ pub fn compact_row_with(v: &VideoItem, active: bool, on_click: Option<Arc<dyn Fn
 
 /// A compact row with its thumbnail at `thumb_size`; `extra` items go into the video's menu.
 pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
+    compact_row_scaled(v, thumb_size, 1.0, active, on_click, extra, cx)
+}
+
+/// `compact_row` with its text scaled by `scale` (1.0 = normal size).
+pub fn compact_row_scaled(v: &VideoItem, thumb_size: Size<Pixels>, scale: f32, active: bool, on_click: Option<Arc<dyn Fn(&mut Window, &mut App)>>, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
     let extra = extra.into();
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
@@ -718,13 +723,13 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(video_title(SharedString::from(format!("crt-{}", v.id)), title).text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text))
+                .child(video_title(SharedString::from(format!("crt-{}", v.id)), title).text_size(px(14. * scale)).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
                 .child({
                     // the channel name opens the channel, like on youtube.com; the rest of the row opens the video
                     let cid = v.channel_id.clone();
                     div()
                         .id(SharedString::from(format!("crc-{}", v.id)))
-                        .text_xs()
+                        .text_size(px(12. * scale))
                         .text_color(p.text2)
                         .truncate()
                         .when(cid.is_some(), |d| d.cursor_pointer().hover(move |s| s.text_color(p.text)))
@@ -738,7 +743,7 @@ pub fn compact_row(v: &VideoItem, thumb_size: Size<Pixels>, active: bool, on_cli
                         })
                         .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("crn-{}", v.id)), v.channel_name.clone()))
                 })
-                .child(div().text_xs().text_color(p.text2).truncate().child(meta_line(v))),
+                .child(div().text_size(px(12. * scale)).text_color(p.text2).truncate().child(meta_line(v))),
         )
         .child(more_button_with(SharedString::from(format!("crm-{}", v.id)), v, extra, cx))
         .into_any_element()

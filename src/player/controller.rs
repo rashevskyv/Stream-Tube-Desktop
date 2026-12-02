@@ -1130,6 +1130,7 @@ impl Player {
             })
             .detach();
         }
+        self.prefetch_upcoming();
         cx.spawn(async move |this, cx| {
             let streams_id = id.clone();
             let res = blocking(move || streams::get_streams(&streams_id)).await;
@@ -1213,6 +1214,25 @@ impl Player {
             });
         })
         .detach();
+    }
+
+    /// Resolves the streams of the next few queued videos (or the autoplay one) in the
+    /// background, one after another, so that moving on starts without the lookup wait.
+    fn prefetch_upcoming(&self) {
+        const AHEAD: usize = 3;
+        let mut ids: Vec<String> = match self.queue_pos {
+            Some(i) => self.queue.iter().skip(i + 1).take(AHEAD).map(|v| v.id.clone()).collect(),
+            None => self.autoplay_next.iter().map(|v| v.id.clone()).collect(),
+        };
+        ids.retain(|id| !id.is_empty());
+        if ids.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for id in ids {
+                let _ = streams::get_streams(&id);
+            }
+        });
     }
 
     /// A live stream stopped: resolve it again and keep playing if it is still on air.
