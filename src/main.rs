@@ -17,6 +17,8 @@ mod media_session;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod perf;
+#[cfg(windows)]
+mod profiler;
 mod player;
 mod recommend;
 mod store;
@@ -42,7 +44,7 @@ fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
                 .filter(|d| d.bounds().intersects(&b))
                 .max_by_key(|d| {
                     let matches_saved = saved_display.is_some_and(|saved| d.uuid().is_ok_and(|id| id.to_string() == saved));
-                    (d.bounds().contains(&b.center()), matches_saved)
+                    (matches_saved, d.bounds().contains(&b.center()))
                 });
             if let Some(display) = display {
                 let bounds = if v
@@ -78,7 +80,8 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
     if b.size.width <= px(0.) || b.size.height <= px(0.) {
         return;
     }
-    let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+    // the monitor the window sits on, by its position (the window's own answer can be the primary one)
+    let display = cx.displays().into_iter().find(|d| d.bounds().contains(&b.center())).or_else(|| window.display(cx)).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
     let v = serde_json::json!({
         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
         "w": f32::from(b.size.width), "h": f32::from(b.size.height),
@@ -115,6 +118,8 @@ fn main() {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
     }
     perf::init();
+    #[cfg(windows)]
+    profiler::start();
     // one running app: a second launch (e.g. a clicked streamtube: link) hands over and
     // exits before it opens the database the running one is using
     let arg = std::env::args().nth(1).unwrap_or_default();

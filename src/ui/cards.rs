@@ -289,7 +289,7 @@ fn save_to_watch_later_now(v: &VideoItem, cx: &mut App) {
 }
 
 /// Takes the video out of the local Watch later list and, when signed in, YouTube's.
-fn remove_from_watch_later_now(v: &VideoItem, cx: &mut App) {
+pub(crate) fn remove_from_watch_later_now(v: &VideoItem, cx: &mut App) {
     if let Some(wl) = store::playlists().into_iter().find(|p| p.protected && p.name == "Watch later") {
         store::playlist_remove(wl.id, &v.id);
     }

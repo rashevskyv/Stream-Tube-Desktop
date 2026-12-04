@@ -5,7 +5,7 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +28,24 @@ pub struct Settings {
     pub comment_text_percent: u32,
     /// video grid card size in percent of normal; Ctrl + wheel over a grid changes it
     pub grid_card_percent: u32,
+    /// a thin progress line along the bottom of the picture while the controls are hidden
+    pub progress_strip: bool,
+    /// mpv `video-sync=display-resample`: frames follow the monitor's refresh, evener at high speeds
+    pub display_sync: bool,
+    pub sidebar_width: f32,
+    pub auto_like_watched: bool,
+    pub auto_like_subscribed: bool,
+    pub auto_comment: bool,
+    pub queue_height: f64,
+    pub queue_remove_watched: bool,
+    /// a video watched past `watched_percent` leaves the local Watch later list (and YouTube's)
+    pub watch_later_remove_watched: bool,
+    /// how many next videos of the queue or playlist get their streams resolved ahead
+    pub queue_preload: u8,
+    pub watched_percent: f64,
+    pub llm_url: String,
+    pub llm_model: String,
+    pub llm_key: String,
     /// thumbnail width in playlist lists; Ctrl + wheel changes it
     pub playlist_thumbnail_width: u32,
     /// empty space left and right of every page, in percent of the window width
@@ -200,12 +218,26 @@ impl Default for Settings {
             theme: "dark".into(),
             app_language: AppLanguage::default(),
             accent: 0xff0033,
-            start_page: "home".into(),
+            start_page: "last".into(),
             minimize_to_tray: false,
             grid_columns: 0,
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             comment_text_percent: 100,
             grid_card_percent: 100,
+            progress_strip: true,
+            display_sync: false,
+            sidebar_width: 232.0,
+            auto_like_watched: false,
+            auto_like_subscribed: false,
+            auto_comment: false,
+            queue_height: 400.0,
+            queue_remove_watched: false,
+            watch_later_remove_watched: false,
+            queue_preload: 3,
+            watched_percent: 80.0,
+            llm_url: "http://localhost:8081/v1".into(),
+            llm_model: "gemini-3.6-flash".into(),
+            llm_key: String::new(),
             playlist_thumbnail_width: 168,
             margin_left_pct: 0,
             margin_right_pct: 0,
@@ -219,7 +251,7 @@ impl Default for Settings {
             theater_mode: false,
             theater_full_height: false,
             pip_always_on_top: false,
-            default_quality: 1080,
+            default_quality: 0,
             codec_pref: "vp9".into(),
             default_speed: 1.0,
             remember_speed_per_channel: true,
@@ -402,18 +434,26 @@ fn normalize_settings(s: &mut Settings) {
         s.up_next_thumbnail_width = DEFAULT_UP_NEXT_THUMBNAIL_WIDTH;
     }
     s.comment_text_percent = s.comment_text_percent.clamp(60, 250);
+    s.queue_height = s.queue_height.clamp(160.0, 1400.0);
+    // the first default pointed at Ollama; the local Gemini proxy replaced it
+    if s.llm_url == "http://localhost:11434/v1" && s.llm_model.is_empty() {
+        s.llm_url = "http://localhost:8081/v1".into();
+        s.llm_model = "gemini-3.6-flash".into();
+    }
+    s.watched_percent = s.watched_percent.clamp(50.0, 100.0);
     s.grid_card_percent = s.grid_card_percent.clamp(50, 250);
     s.playlist_thumbnail_width = s.playlist_thumbnail_width.clamp(96, 480);
     s.margin_left_pct = s.margin_left_pct.min(MAX_MARGIN_PCT);
     s.margin_right_pct = s.margin_right_pct.min(MAX_MARGIN_PCT);
     const LADDER: [u32; 7] = [144, 240, 360, 480, 720, 1080, 1440];
-    if s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
+    if s.default_quality != 0 && s.default_quality != 2160 && s.default_quality != 4320 && !LADDER.contains(&s.default_quality) {
         s.default_quality = LADDER.iter().copied().filter(|l| *l <= s.default_quality.max(144)).max().unwrap_or(1080);
         if s.default_quality < 720 {
             s.default_quality = 1080;
         }
     }
-    s.ui_scale = s.ui_scale.clamp(0.75, 1.5);
+    s.ui_scale = s.ui_scale.clamp(0.75, 2.0);
+    s.sidebar_width = s.sidebar_width.clamp(160.0, 480.0);
     if s.ui_scale == 0.0 {
         s.ui_scale = 1.0;
     }
@@ -1437,6 +1477,7 @@ pub fn playlist_delete(id: i64) {
     let conn = db().lock();
     let _ = conn.execute("DELETE FROM playlists WHERE id=?1 AND protected=0", [id]);
     let _ = conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", [id]);
+    bump_items();
     bump_generation();
 }
 
@@ -1462,6 +1503,7 @@ pub fn playlist_add(id: i64, v: &VideoItem) {
             "INSERT OR IGNORE INTO playlist_items VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, v.id, j, crate::api::json::now(), pos],
         );
+        bump_items();
     }
 }
 
@@ -1470,21 +1512,31 @@ pub fn playlist_remove(id: i64, video_id: &str) {
         "DELETE FROM playlist_items WHERE playlist_id=?1 AND video_id=?2",
         params![id, video_id],
     );
+    bump_items();
 }
 
-/// The video is in the local Watch later list.
+/// Moves on every change of playlist items, so `in_watch_later` can answer from memory.
+static ITEMS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_items() {
+    ITEMS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The video is in the local Watch later list. Asked once per card per frame, so the
+/// ids are kept in a set that is rebuilt only after playlist items change.
 pub fn in_watch_later(video_id: &str) -> bool {
-    db().lock()
-        .query_row(
-            "SELECT 1 FROM playlist_items i JOIN playlists p ON p.id=i.playlist_id
-             WHERE p.protected=1 AND p.name='Watch later' AND i.video_id=?1",
-            [video_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+    static CACHE: std::sync::Mutex<(u64, Option<HashSet<String>>)> = std::sync::Mutex::new((0, None));
+    let gen_ = ITEMS_GEN.load(std::sync::atomic::Ordering::Relaxed);
+    let mut c = CACHE.lock().unwrap();
+    if c.0 != gen_ || c.1.is_none() {
+        let conn = db().lock();
+        let set = conn
+            .prepare("SELECT i.video_id FROM playlist_items i JOIN playlists p ON p.id=i.playlist_id WHERE p.protected=1 AND p.name='Watch later'")
+            .and_then(|mut st| st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect::<HashSet<_>>()))
+            .unwrap_or_default();
+        *c = (gen_, Some(set));
+    }
+    c.1.as_ref().is_some_and(|s| s.contains(video_id))
 }
 
 pub fn playlist_contains(id: i64, video_id: &str) -> bool {
@@ -1516,6 +1568,18 @@ pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
             "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2",
             params![id, vid, i as i64],
         );
+    }
+}
+
+/// Drags an item to the place of another one.
+pub fn playlist_move_to(id: i64, video_id: &str, target_id: &str) {
+    let mut ids: Vec<String> = playlist_items(id).into_iter().map(|v| v.id).collect();
+    let (Some(from), Some(to)) = (ids.iter().position(|v| v == video_id), ids.iter().position(|v| v == target_id)) else { return };
+    let item = ids.remove(from);
+    ids.insert(to, item);
+    let conn = db().lock();
+    for (i, vid) in ids.iter().enumerate() {
+        let _ = conn.execute("UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND video_id=?2", params![id, vid, i as i64]);
     }
 }
 

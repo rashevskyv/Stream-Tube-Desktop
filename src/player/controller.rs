@@ -31,6 +31,8 @@ pub enum PlayerEvent {
     /// average colour of the picture changed (ambient mode)
     Ambient,
     QueueChanged,
+    /// the video was watched enough for an automatic comment
+    AutoComment(String),
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +41,8 @@ pub enum KeyboardFeedback {
     Seek(f64),
 }
 
+pub mod auto_like;
+mod probe;
 mod auto_quality;
 mod vot;
 pub use vot::Vot;
@@ -123,6 +127,15 @@ pub struct Player {
     /// bumps with every translation on/off, so an old poll loop stops
     vot_gen: u64,
     auto: auto_quality::AutoQuality,
+    /// video already auto-liked in this playback
+    auto_liked: Option<String>,
+    /// video already taken out of Watch later in this playback
+    wl_removed: Option<String>,
+    /// when the voice-over mix was last checked to still be in place
+    vot_checked: Option<std::time::Instant>,
+    /// the queue order before the first sort, so "order added" can bring it back
+    queue_added: Option<Vec<String>>,
+    probe_at: std::time::Instant,
     last_progress_save: f64,
     history_report: Option<crate::api::web::PlaybackReport>,
     pub storyboard: Option<Storyboard>,
@@ -275,6 +288,11 @@ impl Player {
             load_serial: 0,
             vot_gen: 0,
             auto: Default::default(),
+            auto_liked: None,
+            wl_removed: None,
+            vot_checked: None,
+            queue_added: None,
+            probe_at: std::time::Instant::now(),
             history_report: None,
             last_progress_save: 0.0,
             storyboard: None,
@@ -425,7 +443,7 @@ impl Player {
             // 1080p60 on an M-series Mac), with the same colours
             ("sws-allow-zimg", "no"),
             ("sws-fast", "yes"),
-            ("video-sync", "audio"),
+            ("video-sync", if s.display_sync { "display-resample" } else { "audio" }),
             ("framedrop", "vo"),
         ];
         let opts: Vec<(&str, &str)> = opts.into_iter().collect();
@@ -441,6 +459,10 @@ impl Player {
             }
         };
         opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
+        // the software renderer has no window to ask, so tell mpv the monitor rate for display sync
+        if let Some(hz) = s.display_sync.then(crate::display::refresh_hz).flatten() {
+            opts_owned.push(("display-fps-override".into(), hz.to_string()));
+        }
         // normal videos reach mpv through the app's local stream proxy, which already
         // uses the user's proxy; mpv itself only fetches live streams directly, and can
         // only use HTTP proxies (127.0.0.1 is excluded through no_proxy, see main)
@@ -624,6 +646,11 @@ impl Player {
                     ("time-pos", PropValue::Double(t)) => {
                         self.time = t;
                         self.auto_quality_tick(cx);
+                        self.auto_like_tick(cx);
+                        self.watch_later_tick(cx);
+                        self.vot_watchdog();
+                        self.probe_tick(cx);
+
                         if t > 0. && self.error.is_none() && !self.loading && !self.buffering && !self.paused && !self.playback_ready {
                             self.set_playback_ready(true, cx);
                         }
@@ -736,6 +763,7 @@ impl Player {
     }
 
     pub fn play_queue_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let idx = self.sweep_watched(idx);
         if let Some(v) = self.queue.get(idx).cloned() {
             self.queue_pos = Some(idx);
             let id = v.id.clone();
@@ -1219,9 +1247,12 @@ impl Player {
     /// Resolves the streams of the next few queued videos (or the autoplay one) in the
     /// background, one after another, so that moving on starts without the lookup wait.
     fn prefetch_upcoming(&self) {
-        const AHEAD: usize = 3;
+        let ahead = crate::store::settings_snapshot().queue_preload.min(5) as usize;
+        if ahead == 0 {
+            return;
+        }
         let mut ids: Vec<String> = match self.queue_pos {
-            Some(i) => self.queue.iter().skip(i + 1).take(AHEAD).map(|v| v.id.clone()).collect(),
+            Some(i) => self.queue.iter().skip(i + 1).take(ahead).map(|v| v.id.clone()).collect(),
             None => self.autoplay_next.iter().map(|v| v.id.clone()).collect(),
         };
         ids.retain(|id| !id.is_empty());
@@ -1464,6 +1495,10 @@ impl Player {
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
             m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            m.set("video-sync", if s.display_sync { "display-resample" } else { "audio" });
+            if let Some(hz) = s.display_sync.then(crate::display::refresh_hz).flatten() {
+                m.set("display-fps-override", &hz.to_string());
+            }
         }
         self.apply_caption_style();
         if self.video.is_some() {

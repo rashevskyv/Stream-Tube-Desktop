@@ -78,3 +78,18 @@ pub fn choose() {}
 fn in_chromeos() -> bool {
     std::path::Path::new("/opt/google/cros-containers").is_dir() || std::env::var_os("SOMMELIER_VERSION").is_some()
 }
+
+/// The refresh rate of the primary monitor in Hz (mpv's software renderer can't see it).
+#[cfg(target_os = "windows")]
+pub fn refresh_hz() -> Option<f64> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: `mode` is a valid DEVMODEW with dmSize set
+    let ok = unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    (ok && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency as f64)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn refresh_hz() -> Option<f64> {
+    None
+}

@@ -780,6 +780,9 @@ impl Render for PlayerView {
         if !show {
             // the controls faded out under a still pointer: no hover-out comes for them
             self.vol_hover = false;
+            if !mini && duration > 0.0 && settings.progress_strip && !pl_is_live(&self.player, cx) {
+                root = root.child(self.render_progress_strip(time, duration, p.accent, cx));
+            }
         }
         if show {
             if !self.mini && !self.pip && store::settings_snapshot().show_player_title {
@@ -1225,6 +1228,17 @@ impl PlayerView {
                     .bg(hsla(0., 0., 1., 0.2))
                     .child(div().h_full().w(relative(frac)).bg(pal(cx).accent)),
             )
+    }
+
+    /// A thin line along the bottom of the picture while the controls are hidden:
+    /// the buffered part, and the played part on top of it.
+    fn render_progress_strip(&self, time: f64, duration: f64, accent: Hsla, cx: &App) -> Div {
+        let frac = |t: f64| (t / duration).clamp(0.0, 1.0) as f32;
+        let mut strip = div().absolute().left_0().right_0().bottom_0().h(px(3.)).bg(hsla(0., 0., 1., 0.25));
+        for (a, b) in self.player.read(cx).buffered_ranges() {
+            strip = strip.child(div().absolute().top_0().bottom_0().left(relative(frac(a))).w(relative((frac(b) - frac(a)).max(0.0))).bg(hsla(0., 0., 1., 0.5)));
+        }
+        strip.child(div().absolute().top_0().bottom_0().left_0().w(relative(frac(time))).bg(accent))
     }
 
     fn render_controls(&mut self, time: f64, duration: f64, ui: UiState, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1867,8 +1881,8 @@ impl PlayerView {
                 .text_color(white())
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
                 .child(div().w_5().when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_5().text_color(white()))).when(active && icon_name.is_none(), |d| d.child(icon("check").size_5().text_color(white()))))
-                .child(div().flex_1().child(label))
-                .when_some(value, |d, v| d.child(div().text_color(hsla(0., 0., 1., 0.7)).child(v)).child(icon("chevron-right").size_4().text_color(white())))
+                .child(div().flex_1().whitespace_nowrap().child(label))
+                .when_some(value, |d, v| d.child(div().flex_none().whitespace_nowrap().text_color(hsla(0., 0., 1., 0.7)).child(v)).child(icon("chevron-right").size_4().text_color(white())))
         };
         let header = |title: &str, back: Menu, cx: &mut Context<Self>| {
             div()
@@ -1896,8 +1910,9 @@ impl PlayerView {
             .absolute()
             .right_3()
             .bottom(px(64.))
-            .w(px(300.))
-            .max_h(px(380.))
+            // follows the UI size and grows with the longest row instead of cutting it
+            .min_w(px(300. * f32::from(crate::ui::ui_rem_size()) / 16.))
+            .max_h(px(380. * f32::from(crate::ui::ui_rem_size()) / 16.))
             .overflow_y_scroll()
             .py_2()
             .rounded_xl()
@@ -1939,8 +1954,8 @@ impl PlayerView {
                 // rest are in the right-click menu, as on youtube.com.
                 panel = panel
                     .child(
-                        row("m-ao".into(), Some("headphones"), translate("Audio only (background)").into(), Some(translate(if audio_only { "On" } else { "Off" }).into()), false)
-                            .on_click(cx.listener(|t, _, _, cx| { t.menu = Some(Menu::AudioOnly); cx.notify() })),
+                        row("m-ao".into(), Some("headphones"), translate("Audio only").into(), Some(translate(if audio_only { "On" } else { "Off" }).into()), false)
+                            .on_click(cx.listener(|t, _, _, cx| { let on = !t.player.read(cx).audio_only; t.player.update(cx, |p, cx| p.set_audio_only(on, cx)); cx.notify() })),
                     )
                     .child({
                         let cur = translate(crate::player::controller::eq_label(&store::settings_snapshot().eq_preset)).to_string();
@@ -2213,4 +2228,9 @@ impl PlayerView {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(panel.relative().right_0().bottom_0())
     }
+}
+
+/// The video is a live stream.
+fn pl_is_live(player: &Entity<crate::player::controller::Player>, cx: &App) -> bool {
+    player.read(cx).streams.as_ref().is_some_and(|s| s.is_live)
 }

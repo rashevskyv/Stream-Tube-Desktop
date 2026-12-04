@@ -207,6 +207,11 @@ pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut
     }
 }
 
+thread_local! {
+    /// Where the right button went down, for the "drag left = Back" gesture.
+    static GESTURE_START: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn go_back(window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.back(window, cx));
@@ -933,7 +938,9 @@ impl AppView {
         // "Background play" off: pause when the window is minimized, resume when restored
         // a hold-for-2x can't outlive the window losing focus (the key/button release goes elsewhere)
         subs.push(cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-            let off = !window.is_window_active() && store::settings_snapshot().audio_only_unfocused;
+            // only a window that is really covered or minimized loses its picture: being
+            // inactive (working on another monitor) is not a reason
+            let off = window_covered(window) && store::settings_snapshot().audio_only_unfocused;
             for player in tab_players(cx) {
                 player.update(cx, |p, cx| p.set_unfocused(off, cx));
             }
@@ -947,6 +954,26 @@ impl AppView {
                 });
             }
         }));
+        // a window being covered sends no event: look twice a second
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last = false;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let ok = this.update_in(cx, |_, window, cx| {
+                    let off = store::settings_snapshot().audio_only_unfocused && window_covered(window);
+                    if off != last {
+                        last = off;
+                        for player in tab_players(cx) {
+                            player.update(cx, |p, cx| p.set_unfocused(off, cx));
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         subs.push(window.observe_window_visibility({
             let paused_by_us = std::rc::Rc::new(std::cell::RefCell::new(Vec::<WeakEntity<Player>>::new()));
             move |vis, window, cx| {
@@ -1010,9 +1037,20 @@ impl AppView {
         cx.set_global(crate::ui::slot::PageClip::default());
         // a YouTube link passed on the command line opens directly
         let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
+        // once: the old default "Home" becomes "Where I left off"
+        if store::kv_get("start_last_migrated").is_none() {
+            store::kv_set("start_last_migrated", "1");
+            if store::settings_snapshot().start_page == "home" {
+                store::update_settings(|s| s.start_page = "last".into());
+            }
+        }
         let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
             "subscriptions" => Route::Subscriptions,
             "history" => Route::History,
+            "last" => store::kv_get("last_route")
+                .and_then(|j| serde_json::from_str::<Route>(&j).ok())
+                .filter(|r| !matches!(r, Route::Watch { .. } | Route::Shorts(_)))
+                .unwrap_or(Route::Home),
             _ => Route::Home,
         });
         crate::perf::mark("app shell");
@@ -3018,7 +3056,8 @@ impl AppView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(232.))
+            // the drawer has no resize handle, so it grows with the text size instead
+            .w(px(if is_watch { s.sidebar_width.max(260.) * f32::from(crate::ui::ui_rem_size()) / 16. } else { s.sidebar_width }))
             .h_full()
             .px_2()
             .pt_1()
@@ -3329,7 +3368,7 @@ impl AppView {
                     div()
                         .id("ctx-menu")
                         .occlude()
-                        .min_w(px(240.))
+                        .min_w(px(240. * f32::from(ui_rem_size()) / 16.))
                         .py_2()
                         .rounded_xl()
                         .bg(p.surface2)
@@ -3772,8 +3811,8 @@ impl AppView {
                     .child(
                         div()
                             .id("dialog")
-                            .w(px(if hero { 520. } else if wide { 420. } else { 380. }))
-                            .max_h(px(if hero { 640. } else { 520. }))
+                            .w(px(if hero { 520. } else if wide { 420. } else { 380. } * f32::from(ui_rem_size()) / 16.))
+                            .max_h(px(if hero { 640. } else { 520. } * f32::from(ui_rem_size()) / 16.))
                             .when(!hero, |d| d.overflow_y_scroll().p_5())
                             .when(hero, |d| d.overflow_hidden())
                             .rounded(px(if hero { 20. } else { 12. }))
@@ -3859,6 +3898,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::APP_RENDERS, 1);
+        remember_route(&self.route);
         CONTROL_RECTS.with(|r| r.borrow_mut().0.clear());
         {
             static FIRST: std::sync::Once = std::sync::Once::new();
@@ -3908,8 +3948,45 @@ impl Render for AppView {
             .text_color(p.text)
             .font_family(".SystemUIFont")
             .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
+            .on_drag_move::<SidebarResize>(|e, _, cx| {
+                store::update_settings(|s| s.sidebar_width = f32::from(e.event.position.x).clamp(160.0, 480.0));
+                cx.refresh_windows();
+            })
+            // Ctrl + wheel over any part of the interface not handled below scales the whole interface
+            .on_scroll(|e, _, cx| {
+                if !e.modifiers.control {
+                    return;
+                }
+                let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
+                if dy == 0.0 {
+                    return;
+                }
+                store::update_settings(|s| s.ui_scale = ((s.ui_scale + if dy > 0.0 { 0.05 } else { -0.05 }) * 100.0).round() / 100.0);
+                crate::ui::apply_theme(None, cx);
+                cx.refresh_windows();
+                cx.stop_propagation();
+            })
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
+            // mouse gesture: hold the right button and move left = Back
+            .capture_any_mouse_down(|e, _, _| {
+                if e.button == MouseButton::Right {
+                    GESTURE_START.set(Some(e.position));
+                }
+            })
+            .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, window, cx| {
+                if e.button != MouseButton::Right {
+                    return;
+                }
+                let Some(start) = GESTURE_START.take() else { return };
+                let (dx, dy) = (f32::from(e.position.x - start.x), f32::from(e.position.y - start.y));
+                if dx < -80.0 && dy.abs() < dx.abs() / 2.0 {
+                    // the right press opened a context menu: a gesture closes it
+                    cx.set_global(OpenMenu(None));
+                    cx.stop_propagation();
+                    this.back(window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _, window, cx| this.back(window, cx)),
@@ -3964,7 +4041,28 @@ impl Render for AppView {
                 // on watch pages the sidebar is an overlay drawer (like YouTube)
                 None
             } else {
-                Some(self.render_sidebar(cx))
+                let side = self.render_sidebar(cx);
+                // a strip on the right edge drags the sidebar wider or narrower
+                Some(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .child(side)
+                        .child(
+                            div()
+                                .id("sidebar-resize")
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h_full()
+                                .w(px(6.))
+                                .cursor_col_resize()
+                                .hover(move |s| s.bg(p.hover))
+                                .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| SidebarResizeGhost)),
+                        )
+                        .into_any_element(),
+                )
             };
             root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).child(
                 div()
@@ -3976,10 +4074,28 @@ impl Render for AppView {
                         // empty space left and right of the page (Settings -> Tweaks); the video pages keep the full width
                         let st = store::settings_snapshot();
                         let w: f32 = window.viewport_size().width.into();
-                        let (l, r) = if is_watch || is_shorts { (0., 0.) } else { (st.margin_left_pct as f32 / 100. * w, st.margin_right_pct as f32 / 100. * w) };
+                        // Settings is centered with empty space of its own, and the margin editor lives there:
+                        // dragging the handles moves only the picture, not the page around it
+                        let plain = is_watch || is_shorts || self.route == Route::Settings;
+                        let guides = self.route == Route::Settings && settings::margins_dragging();
+                        let (l, r) = if plain && !guides { (0., 0.) } else { (st.margin_left_pct as f32 / 100. * w, st.margin_right_pct as f32 / 100. * w) };
                         let room = (w - 640.).max(0.);
                         let k = if l + r > room && l + r > 0. { room / (l + r) } else { 1. };
-                        div().flex_1().min_w_0().h_full().pl(px(l * k)).pr(px(r * k)).child(page_area.size_full())
+                        let (l, r) = (l * k, r * k);
+                        if plain {
+                            // while a margin handle is dragged, lines show where other pages will end
+                            let accent = pal(cx).accent;
+                            let line = || div().absolute().top_0().bottom_0().w(px(2.)).bg(accent);
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .relative()
+                                .child(page_area.size_full())
+                                .when(guides, |d| d.child(line().left(px(l))).child(line().right(px(r))))
+                        } else {
+                            div().flex_1().min_w_0().h_full().pl(px(l)).pr(px(r)).child(page_area.size_full())
+                        }
                     }),
             );
             // Shorts keep their own player
@@ -4235,6 +4351,107 @@ pub fn refresh_all_pages(cx: &mut App) {
 }
 
 /// True when the window is minimized (iconic). Elsewhere a hidden window counts as minimized.
+/// The window is minimized, in the tray, or completely covered by other windows
+/// (inactive but visible on another monitor is NOT covered). Windows only.
+fn window_covered(window: &Window) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[derive(Clone, Copy, Default)]
+        #[repr(C)]
+        struct Rc4 {
+            l: i32,
+            t: i32,
+            r: i32,
+            b: i32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+            fn IsWindowVisible(hwnd: isize) -> i32;
+            fn IsIconic(hwnd: isize) -> i32;
+            fn GetWindowRect(hwnd: isize, r: *mut Rc4) -> i32;
+            fn GetWindowLongW(hwnd: isize, idx: i32) -> i32;
+            fn GetLayeredWindowAttributes(hwnd: isize, key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
+        }
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmGetWindowAttribute(hwnd: isize, attr: u32, out: *mut core::ffi::c_void, size: u32) -> i32;
+        }
+        fn frame(hwnd: isize) -> Rc4 {
+            let mut r = Rc4::default();
+            // SAFETY: `r` is a valid out buffer of the size passed
+            unsafe {
+                if DwmGetWindowAttribute(hwnd, 9, &mut r as *mut _ as *mut _, std::mem::size_of::<Rc4>() as u32) != 0 {
+                    GetWindowRect(hwnd, &mut r);
+                }
+            }
+            r
+        }
+        if window_minimized(window) {
+            return true;
+        }
+        let Ok(h) = HasWindowHandle::window_handle(window) else { return false };
+        let RawWindowHandle::Win32(w) = h.as_raw() else { return false };
+        let me = w.hwnd.get();
+        // what of our window is still visible: start with all of it, cut away every opaque window above it
+        let mut left = vec![frame(me)];
+        let mut other = me;
+        for _ in 0..400 {
+            // SAFETY: plain window queries on handles from the z-order walk
+            unsafe {
+                other = GetWindow(other, 3); // GW_HWNDPREV: the window above
+                if other == 0 {
+                    break;
+                }
+                if IsWindowVisible(other) == 0 || IsIconic(other) != 0 {
+                    continue;
+                }
+                let ex = GetWindowLongW(other, -20) as u32;
+                if ex & 0x20 != 0 {
+                    continue; // click-through overlay
+                }
+                if ex & 0x8_0000 != 0 {
+                    let (mut key, mut alpha, mut fl) = (0u32, 0u8, 0u32);
+                    if GetLayeredWindowAttributes(other, &mut key, &mut alpha, &mut fl) == 0 || fl & 1 != 0 || (fl & 2 != 0 && alpha < 255) {
+                        continue; // see-through
+                    }
+                }
+                let mut cloaked = 0u32;
+                if DwmGetWindowAttribute(other, 14, &mut cloaked as *mut _ as *mut _, 4) == 0 && cloaked != 0 {
+                    continue;
+                }
+            }
+            let c = frame(other);
+            if c.r <= c.l || c.b <= c.t {
+                continue;
+            }
+            let mut next = Vec::with_capacity(left.len() + 3);
+            for a in left {
+                if c.l >= a.r || c.r <= a.l || c.t >= a.b || c.b <= a.t {
+                    next.push(a);
+                    continue;
+                }
+                if c.t > a.t { next.push(Rc4 { l: a.l, t: a.t, r: a.r, b: c.t }); }
+                if c.b < a.b { next.push(Rc4 { l: a.l, t: c.b, r: a.r, b: a.b }); }
+                let (t, b) = (c.t.max(a.t), c.b.min(a.b));
+                if c.l > a.l { next.push(Rc4 { l: a.l, t, r: c.l, b }); }
+                if c.r < a.r { next.push(Rc4 { l: c.r, t, r: a.r, b }); }
+            }
+            left = next;
+            if left.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        // elsewhere "inactive" was the old rule; keep it
+        !window.is_window_active()
+    }
+}
+
 fn window_minimized(window: &Window) -> bool {
     #[cfg(windows)]
     {
@@ -4296,6 +4513,8 @@ fn load_mini_geom() -> (f32, f32, f32) {
 /// 24 px icon, and a switch-like checkbox at the end of on/off rows.
 fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>) -> AnyElement {
     let text = hsla(0., 0., 0.933, 1.);
+    // follows the UI size, and grows with the longest label instead of cutting it
+    let k = f32::from(ui_rem_size()) / 16.;
     let rows = items.into_iter().enumerate().map(move |(i, it)| {
         let act = it.action.clone();
         div()
@@ -4305,15 +4524,15 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>) -> AnyElement {
                     .id(SharedString::from(format!("pm-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(40.))
-                    .pr(px(15.))
+                    .h(px(40. * k))
+                    .pr(px(15. * k))
                     .cursor_pointer()
-                    .text_size(px(13.))
+                    .text_size(px(13. * k))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text)
                     .hover(|s| s.bg(hsla(0., 0., 1., 0.1)))
-                    .child(div().w(px(44.)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20.)).text_color(text)))
-                    .child(div().flex_1().pr_4().child(it.label.clone()))
+                    .child(div().w(px(44. * k)).flex_none().flex().justify_center().child(icon(it.icon).size(px(20. * k)).text_color(text)))
+                    .child(div().flex_1().pr_4().whitespace_nowrap().child(it.label.clone()))
                     .when_some(it.checked, |d, on| d.child(menu_checkbox(on)))
                     .on_click(move |_, window, cx| {
                         cx.set_global(OpenMenu(None));
@@ -4327,7 +4546,7 @@ fn player_menu(pos: Point<Pixels>, items: Vec<MenuItem>) -> AnyElement {
             div()
                 .id("ctx-menu")
                 .occlude()
-                .w(px(270.))
+                .min_w(px(270. * k))
                 .py_2()
                 .rounded(px(12.))
                 // youtube.com blurs what's behind its 60% black; without a blur, a darker fill keeps it readable
@@ -4363,4 +4582,34 @@ fn menu_checkbox(on: bool) -> impl IntoElement {
                 .bg(if on { hsla(0., 0., 1., 1.) } else { hsla(0., 0., 0.75, 1.) })
                 .shadow_sm(),
         )
+}
+
+
+/// The sidebar's right edge being dragged.
+#[derive(Clone)]
+struct SidebarResize;
+
+/// Nothing is drawn next to the pointer while the sidebar is resized.
+struct SidebarResizeGhost;
+
+impl Render for SidebarResizeGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_0()
+    }
+}
+
+
+/// Keeps the page the user is on, so the next start can open it again (video pages are left out).
+fn remember_route(route: &Route) {
+    static LAST: parking_lot::Mutex<Option<Route>> = parking_lot::Mutex::new(None);
+    if matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
+        return;
+    }
+    let mut last = LAST.lock();
+    if last.as_ref() != Some(route) {
+        if let Ok(json) = serde_json::to_string(route) {
+            store::kv_set("last_route", &json);
+        }
+        *last = Some(route.clone());
+    }
 }

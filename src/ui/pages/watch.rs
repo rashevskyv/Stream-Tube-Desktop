@@ -111,6 +111,7 @@ impl WatchPage {
             match ev {
                 PlayerEvent::Ended => this.on_ended(cx),
                 PlayerEvent::QueueChanged => cx.notify(),
+                PlayerEvent::AutoComment(id) => this.auto_comment(id, cx),
                 // Re-rendering the page lays out every comment, queue row and related
                 // video again, so only do it when the glow is actually shown (#307, #332)
                 PlayerEvent::Ambient => {
@@ -1483,6 +1484,7 @@ impl WatchPage {
         }
         Some(
             div()
+                .id("queue-panel")
                 .flex()
                 .flex_col()
                 .rounded_xl()
@@ -1490,6 +1492,12 @@ impl WatchPage {
                 .border_color(p.border)
                 .overflow_hidden()
                 .mb_4()
+                // dragging the bottom handle sets the list height (the header above it is about 68 px)
+                .on_drag_move::<QueueResize>(|e, _, cx| {
+                    let h = f32::from(e.event.position.y - e.bounds.origin.y) - 68.0 - 8.0;
+                    store::update_settings(|s| s.queue_height = (h as f64).clamp(160.0, 1400.0));
+                    cx.refresh_windows();
+                })
                 .child(
                     div()
                         .flex()
@@ -1532,7 +1540,14 @@ impl WatchPage {
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
             .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
             .unwrap_or_else(|| translate("Queue").into());
-        let mut list = div().id("queue-list").flex().flex_col().max_h(px(400.)).overflow_y_scroll().track_scroll(&self.queue_scroll);
+        let mut list = div().id("queue-list").flex().flex_col().max_h(px(store::settings_snapshot().queue_height as f32)).overflow_y_scroll().track_scroll(&self.queue_scroll).on_scroll(|e, _, cx| {
+            if e.modifiers.control {
+                let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
+                store::update_settings(|s| s.queue_height = (s.queue_height + if dy > 0.0 { 40.0 } else { -40.0 }).clamp(160.0, 1400.0));
+                cx.refresh_windows();
+                cx.stop_propagation();
+            }
+        });
         // Wait for the first layout pass before calling scroll_to_top_of_item;
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
@@ -1572,12 +1587,27 @@ impl WatchPage {
                     })
                 })]
             };
+            let (plx, plm) = (pl.clone(), pl.clone());
+            let drag_title = v.title.clone();
             list = list.child(
                 div()
+                    .id(SharedString::from(format!("qrow-{i}")))
                     .flex()
                     .items_center()
                     .gap_1()
                     .px_2()
+                    .drag_over::<QueueDrag>(move |s, _, _, _| s.border_t_2().border_color(p.accent))
+                    .on_drop(move |d: &QueueDrag, _, cx| { let from = d.0; plm.update(cx, |p, cx| p.move_queue_item(from, i, cx)); })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qgrip-{i}")))
+                            .flex_none()
+                            .cursor_grab()
+                            .text_color(p.text2)
+                            .hover(move |s| s.text_color(p.text))
+                            .child(icon("grip-vertical"))
+                            .on_drag(QueueDrag(i), move |_, _, _, cx| cx.new(|_| QueueDragView(drag_title.clone()))),
+                    )
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
                     .child(compact_row_with(
                         v,
@@ -1593,13 +1623,33 @@ impl WatchPage {
                         })),
                         extra,
                         cx,
-                    )),
+                    ))
+                    // the playing video stays: removing it would leave the queue without a position
+                    .when(pos != Some(i), |d| {
+                        d.child(
+                            div().flex_none().self_stretch().flex().flex_col().justify_end().child(
+                                icon_button(SharedString::from(format!("qx-{i}")), "x", cx).size_7().on_click(move |_, _, cx| {
+                                    plx.update(cx, |p, cx| {
+                                        if i < p.queue.len() {
+                                            p.queue.remove(i);
+                                            if let Some(cur) = p.queue_pos.filter(|c| *c > i) {
+                                                p.queue_pos = Some(cur - 1);
+                                            }
+                                            cx.notify();
+                                        }
+                                    })
+                                }),
+                            ),
+                        )
+                    }),
             );
         }
         let plc2 = pl.clone();
         let plc3 = pl.clone();
+        let plsort = pl.clone();
         Some(
             div()
+                .id("queue-panel")
                 .flex()
                 .flex_col()
                 .rounded_xl()
@@ -1607,6 +1657,12 @@ impl WatchPage {
                 .border_color(p.border)
                 .overflow_hidden()
                 .mb_4()
+                // dragging the bottom handle sets the list height (the header above it is about 68 px)
+                .on_drag_move::<QueueResize>(|e, _, cx| {
+                    let h = f32::from(e.event.position.y - e.bounds.origin.y) - 68.0 - 8.0;
+                    store::update_settings(|s| s.queue_height = (h as f64).clamp(160.0, 1400.0));
+                    cx.refresh_windows();
+                })
                 .child(
                     div()
                         .flex()
@@ -1631,6 +1687,15 @@ impl WatchPage {
                             div()
                                 .flex()
                                 .flex_none()
+                                .child(icon_button("q-sort", "arrow-up-down", cx).on_click(move |ev, window, cx| {
+                                    use crate::player::controller::auto_like::QueueSort;
+                                    let item = |label: &str, by: QueueSort| {
+                                        let pl = plsort.clone();
+                                        crate::ui::app::MenuItem::new("arrow-up-down", translate(label), move |_, cx| pl.update(cx, |p, cx| p.sort_queue(by, cx)))
+                                    };
+                                    let items = vec![item("Newest first", QueueSort::Newest), item("Oldest first", QueueSort::Oldest), item("Order added", QueueSort::Added)];
+                                    open_menu(ev.position(), items, window, cx);
+                                }))
                                 .child(icon_button("q-shuffle", "shuffle", cx).on_click(move |_, _, cx| {
                                     plc2.update(cx, |p, cx| p.shuffle_queue(cx));
                                 }))
@@ -1640,6 +1705,19 @@ impl WatchPage {
                         ),
                 )
                 .child(nested_scroll("queue-wrap", list))
+                .child(
+                    div()
+                        .id("queue-resize")
+                        .h_4()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_row_resize()
+                        .bg(p.surface)
+                        .child(div().w_12().h_1().rounded_full().bg(p.text2))
+                        .on_drag(QueueResize, |_, _, _, cx| cx.new(|_| QueueResizeGhost)),
+                )
                 .into_any_element(),
         )
     }
@@ -2257,5 +2335,54 @@ mod queue_merge_tests {
         assert_eq!(queue_scroll_action(Some(50), Some(50), true, false), QueueScrollAction::None);
         // Changing position (e.g. shuffle) scrolls to the new position.
         assert_eq!(queue_scroll_action(Some(12), Some(50), true, false), QueueScrollAction::ScrollTo(11));
+    }
+}
+
+impl WatchPage {
+    /// Writes a comment with the configured LLM and posts it, once the comments for this video are ready.
+    fn auto_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.id != id { return; }
+        let Some(account) = self.comment_account() else { return };
+        let Some(params) = self.comments.as_ref().and_then(Load::ready).and_then(|c| c.create_params.clone()) else { return };
+        let Some(w) = self.info.ready() else { return };
+        let (title, channel, description) = (w.title.clone(), w.channel.name.clone(), w.description.clone());
+        let chapters: Vec<String> = w.chapters.iter().map(|c| c.title.clone()).collect();
+        cx.spawn(async move |this, cx| {
+            let posted = blocking(move || {
+                let text = crate::api::llm::write_comment(&title, &channel, &description, &chapters)?;
+                innertube::post_comment(&account, &params, &text)
+            }).await;
+            let _ = this.update(cx, |_, cx| {
+                if posted.is_ok() { toast(cx, translate("Comment posted")); }
+            });
+        }).detach();
+    }
+}
+
+
+/// A queue row being dragged by its grip: where it comes from.
+#[derive(Clone)]
+struct QueueDrag(usize);
+
+/// What follows the pointer while a queue row is dragged.
+struct QueueDragView(String);
+
+impl Render for QueueDragView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div().px_3().py_1().max_w(px(320.)).rounded_lg().bg(p.surface).border_1().border_color(p.border).text_sm().text_color(p.text).truncate().child(self.0.clone())
+    }
+}
+
+/// The bottom handle of the queue panel being dragged.
+#[derive(Clone)]
+struct QueueResize;
+
+/// Nothing is drawn next to the pointer while the queue is resized.
+struct QueueResizeGhost;
+
+impl Render for QueueResizeGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_0()
     }
 }

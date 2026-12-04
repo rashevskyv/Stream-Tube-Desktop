@@ -6,11 +6,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::time::Duration;
 
-/// The speeds one click on the speed button steps through; the full range is in the settings menu.
-const SPEED_STEPS: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
-
 impl PlayerView {
-    /// Shows the speed; a click goes to the next of `SPEED_STEPS`, from the last back to 1x.
+    /// Shows the speed; a click opens the speed menu.
     pub(super) fn speed_button(&self, compact: bool, cx: &Context<Self>) -> Stateful<Div> {
         let speed = self.player.read(cx).speed;
         let size = if compact { px(32.) } else { px(40.) };
@@ -31,11 +28,10 @@ impl PlayerView {
             .child(speed_label(speed))
             .tooltip(|window, cx| component::tooltip::Tooltip::new(translate("Playback speed")).build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.player.update(cx, |p, cx| {
-                    let next = SPEED_STEPS.into_iter().find(|s| *s > p.speed + 0.001).unwrap_or(1.0);
-                    p.set_speed(next);
-                    cx.notify();
-                });
+                // a mouse-down here already closed an open menu (outside click); don't reopen it
+                let just_closed = this.menu_closed_at.elapsed() < Duration::from_millis(400);
+                this.menu = if this.menu.is_some() || just_closed { None } else { Some(Menu::Speed) };
+                cx.notify();
             }))
     }
 

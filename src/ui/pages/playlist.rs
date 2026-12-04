@@ -1,4 +1,4 @@
-use crate::api::innertube;
+﻿use crate::api::innertube;
 use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::player::controller::player;
@@ -244,7 +244,14 @@ impl PlaylistPage {
                     innertube::append_unique_videos(v, more);
                 }
                 cx.notify();
-                let watched: Vec<String> = this.videos.ready().map(|v| v.iter().filter(|v| is_watched(&v.id, cx)).map(|v| v.id.clone()).collect()).unwrap_or_default();
+                // the same threshold as the queue's auto-removal ("Counts as watched from")
+                let ratio = store::settings_snapshot().watched_percent / 100.0;
+                let prog = store::progress_map();
+                let watched: Vec<String> = this
+                    .videos
+                    .ready()
+                    .map(|v| v.iter().filter(|v| prog.get(&v.id).is_some_and(|(p, d)| *d > 0.0 && p / d >= ratio)).map(|v| v.id.clone()).collect())
+                    .unwrap_or_default();
                 if watched.is_empty() {
                     toast(cx, format!("No watched videos in {}", this.title));
                     return;
@@ -449,6 +456,7 @@ impl Render for PlaylistPage {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(icon_button("pl-dl", "download", cx).bg(p.chip).on_click(cx.listener(|this, _, _, cx| {
                         let vids = this.videos.ready().cloned().unwrap_or_default();
@@ -556,10 +564,44 @@ impl Render for PlaylistPage {
                     } else {
                         MenuExtra::default()
                     };
+                    let (vid, drag_title) = (v.id.clone(), v.title.clone());
+                    let rm_id = v.id.clone();
                     let row = div()
+                        .id(SharedString::from(format!("plrow-{i}")))
                         .flex()
                         .items_center()
                         .gap_2()
+                        .when_some(local_id, |d, lid| {
+                            let target = v.id.clone();
+                            let page = cx.entity().downgrade();
+                            d.drag_over::<PlDrag>(move |s, _, _, _| s.border_t_2().border_color(p.accent)).on_drop(move |dr: &PlDrag, _, cx| {
+                                store::playlist_move_to(lid, &dr.0, &target);
+                                let _ = page.update(cx, |this, cx| {
+                                    this.reload_local();
+                                    cx.notify();
+                                });
+                            })
+                        })
+                        .when(editable, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_none()
+                                    .when(local_id.is_some(), |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("plgrip-{i}")))
+                                                .cursor_grab()
+                                                .text_color(p.text2)
+                                                .hover(move |s| s.text_color(p.text))
+                                                .child(icon("grip-vertical"))
+                                                .on_drag(PlDrag(vid.clone()), move |_, _, _, cx| cx.new(|_| PlDragView(drag_title.clone()))),
+                                        )
+                                    })
+                                    .child(icon_button(SharedString::from(format!("plx-{i}")), "x", cx).size_7().on_click(cx.listener(move |this, _, _, cx| this.remove_video(rm_id.clone(), cx)))),
+                            )
+                        })
                         .child(div().w_6().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
                         .child(div().flex_1().min_w_0().child(crate::ui::cards::compact_row_wide(
                             v,
@@ -575,30 +617,7 @@ impl Render for PlaylistPage {
                             }),
                             extra,
                             cx,
-                        )))
-                        .when_some(local_id, |d, lid| {
-                            let (a, b, c) = (v.id.clone(), v.id.clone(), v.id.clone());
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(icon_button(SharedString::from(format!("up-{i}")), "chevron-up", cx).size_7().on_click(cx.listener(move |this, _, _, cx| {
-                                        store::playlist_move(lid, &a, -1);
-                                        this.reload_local();
-                                        cx.notify();
-                                    })))
-                                    .child(icon_button(SharedString::from(format!("dn-{i}")), "chevron-down", cx).size_7().on_click(cx.listener(move |this, _, _, cx| {
-                                        store::playlist_move(lid, &b, 1);
-                                        this.reload_local();
-                                        cx.notify();
-                                    }))),
-                            )
-                            .child(icon_button(SharedString::from(format!("rm-{i}")), "trash-2", cx).on_click(cx.listener(move |this, _, _, cx| {
-                                store::playlist_remove(lid, &c);
-                                this.reload_local();
-                                cx.notify();
-                            })))
-                        });
+                        )));
                     col = col.child(row);
                 }
                 if self.loading_more {
@@ -608,5 +627,19 @@ impl Render for PlaylistPage {
             }
         };
         page_scroll("pl-scroll", &self.scroll).child(div().flex().items_start().gap_6().px_6().pt_6().pb_24().child(header).child(list))
+    }
+}
+
+/// A playlist row being dragged by its grip: the video id.
+#[derive(Clone)]
+struct PlDrag(String);
+
+/// What follows the pointer while a playlist row is dragged.
+struct PlDragView(String);
+
+impl Render for PlDragView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        div().px_3().py_1().max_w(px(320.)).rounded_lg().bg(p.surface).border_1().border_color(p.border).text_sm().text_color(p.text).truncate().child(self.0.clone())
     }
 }

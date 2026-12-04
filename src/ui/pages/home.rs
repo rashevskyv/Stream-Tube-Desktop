@@ -32,6 +32,7 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     }
     seen.shuffle(&mut rng);
     fresh.append(&mut seen);
+    let fresh = drop_seen(fresh, &mut Default::default());
     *LAST_TOP.lock() = fresh.iter().take(24).filter_map(id).collect();
     fresh
 }
@@ -442,7 +443,9 @@ impl HomePage {
                 this.loading_more = false;
                 if let Ok(p) = res {
                     if let Some(items) = this.items.ready_mut() {
-                        Arc::make_mut(items).extend(p.items);
+                        let mut seen = items.iter().filter_map(|i| if let Item::Video(v) = i { Some(v.id.clone()) } else { None }).collect();
+                        let more = drop_seen(p.items, &mut seen);
+                        Arc::make_mut(items).extend(more);
                     }
                     this.continuation = p.continuation;
                 } else {
@@ -572,4 +575,9 @@ impl Render for HomePage {
             .child(chips.overflow_hidden())
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }
+}
+
+/// Drops videos that are already in `seen` (and repeats within `items`), so a card never shows twice.
+fn drop_seen(items: Vec<Item>, seen: &mut std::collections::HashSet<String>) -> Vec<Item> {
+    items.into_iter().filter(|i| match i { Item::Video(v) => seen.insert(v.id.clone()), _ => true }).collect()
 }

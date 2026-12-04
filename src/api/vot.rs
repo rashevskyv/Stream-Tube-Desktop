@@ -110,14 +110,39 @@ pub fn lacks_dub(info: &StreamInfo, prefs: &[String], vot_lang: &str) -> bool {
     !is(&source_lang(info)) && !info.audio.iter().any(|a| a.audio_language.as_deref().is_some_and(is) || is(&a.quality_label))
 }
 
-/// The video's spoken language for Yandex ("en" from "en-US"); English when YouTube doesn't say.
+/// Videos in these languages play as they are, never with a voice-over.
+const PLAY_AS_IS: [&str; 3] = ["ru", "uk", "be"];
+
+/// True when the video is spoken in Russian, Ukrainian or Belarusian.
+pub fn plays_as_is(info: &StreamInfo) -> bool {
+    PLAY_AS_IS.contains(&source_lang(info).as_str())
+}
+
+/// The video's spoken language for Yandex ("en" from "en-US"). When YouTube doesn't say,
+/// the automatic captions' language, then the script of the title and description; else English.
 fn source_lang(info: &StreamInfo) -> String {
     let tag = info
         .original_language
         .clone()
         .or_else(|| info.audio.iter().find(|a| a.audio_default).and_then(|a| a.audio_language.clone()))
+        .or_else(|| info.captions.iter().find(|c| c.auto).map(|c| c.lang.clone()))
+        .or_else(|| text_lang(&format!("{} {}", info.title, info.description)).map(str::to_string))
         .unwrap_or_else(|| "en".into());
     tag.split(['-', '_', '.']).next().unwrap_or("en").to_lowercase()
+}
+
+/// "uk" or "ru" when the text is mostly Cyrillic (Ukrainian when it has і, ї, є or ґ).
+fn text_lang(text: &str) -> Option<&'static str> {
+    let (mut cyr, mut lat, mut uk) = (0, 0, 0);
+    for ch in text.chars().take(600) {
+        match ch {
+            'і' | 'ї' | 'є' | 'ґ' | 'І' | 'Ї' | 'Є' | 'Ґ' => (cyr, uk) = (cyr + 1, uk + 1),
+            '\u{0400}'..='\u{04FF}' => cyr += 1,
+            'a'..='z' | 'A'..='Z' => lat += 1,
+            _ => {}
+        }
+    }
+    (cyr > lat).then_some(if uk > 0 { "uk" } else { "ru" })
 }
 
 /// The smallest audio stream of known size, in the original language when there is one.
@@ -358,6 +383,16 @@ mod tests {
         assert_eq!(m.int(4), Some(1));
         assert_eq!(m.int(5), Some(300));
         assert_eq!(m.str(1).as_deref(), Some("https://a/b.mp3"));
+    }
+
+    #[test]
+    fn slavic_videos_play_as_is() {
+        let ru = StreamInfo { title: "Как устроен кэш процессора".into(), ..Default::default() };
+        let uk = StreamInfo { title: "Як влаштований кеш процесора і пам'ять".into(), ..Default::default() };
+        let en = StreamInfo { title: "How a CPU cache works".into(), ..Default::default() };
+        let tagged = StreamInfo { title: "Как устроен кэш".into(), original_language: Some("en-US".into()), ..Default::default() };
+        assert!(plays_as_is(&ru) && plays_as_is(&uk));
+        assert!(!plays_as_is(&en) && !plays_as_is(&tagged));
     }
 
     /// cargo test vot -- --ignored  (needs the network)

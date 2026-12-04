@@ -6,6 +6,7 @@ use crate::ui::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
 mod margins;
+pub(crate) use margins::margins_dragging;
 mod voice;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,6 +79,9 @@ impl SettingsPage {
             ("captions_lang", s.captions_lang.clone(), "en", |s, v| s.captions_lang = v),
             ("sb_min", format!("{}", s.sb_min_duration), "0", |s, v| s.sb_min_duration = v.parse().unwrap_or(0.0)),
             ("sb_user_id", s.sb_user_id.clone(), "Paste your private user ID", |s, v| s.sb_user_id = v),
+            ("llm_url", s.llm_url.clone(), "http://localhost:11434/v1", |s, v| s.llm_url = v),
+            ("llm_model", s.llm_model.clone(), "Model name", |s, v| s.llm_model = v),
+            ("llm_key", s.llm_key.clone(), "API key (empty for a local model)", |s, v| s.llm_key = v),
         ];
         let mut inputs = Vec::new();
         let mut subs = Vec::new();
@@ -670,7 +674,7 @@ impl SettingsPage {
             ))
             .child(row("Theme", "", self.choice("theme", &[("dark".to_string(), "Dark"), ("light".to_string(), "Light"), ("system".to_string(), "System")], s.theme.clone(), |s, v| s.theme = v, cx), cx))
             .child(row("Accent color", "Switches, highlights, progress and the seek bar", accent_swatches(s.accent, cx), cx))
-            .child(row("Start page", "", self.choice("start", &[("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
+            .child(row("Start page", "", self.choice("start", &[("last".to_string(), "Where I left off"), ("home".to_string(), "Home"), ("subscriptions".to_string(), "Subscriptions"), ("history".to_string(), "History")], s.start_page.clone(), |s, v| s.start_page = v, cx), cx))
             .child(row(
                 "Cast over LAN",
                 crate::lan_cast::url(cx).unwrap_or("Send a YouTube link from your phone"),
@@ -700,7 +704,7 @@ impl SettingsPage {
                 },
                 cx,
             ))
-            .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
+            .child(row("Interface size", "", self.choice("scale", &[(0.9f32, "90%"), (1.0, "100%"), (1.1, "110%"), (1.25, "125%"), (1.5, "150%"), (1.75, "175%"), (2.0, "200%")], s.ui_scale, |s, v| s.ui_scale = v, cx), cx))
             .child(row(
                 "Always show scrollbars",
                 "Otherwise they appear when the pointer is over a page. Drag one, or click its track, to scroll",
@@ -755,7 +759,7 @@ impl SettingsPage {
             .child(row(
                 "Default quality",
                 "Maximum resolution to start videos at",
-                self.choice("q", &[(2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
+                self.choice("q", &[(0u32, "Auto"), (2160u32, "4K"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (480, "480p"), (360, "360p")], s.default_quality, |s, v| s.default_quality = v, cx),
                 cx,
             ))
             .child(row(
@@ -767,12 +771,48 @@ impl SettingsPage {
             .child(row("Preferred codec", "", self.choice("codec", &[("vp9".to_string(), "VP9"), ("av1".to_string(), "AV1"), ("h264".to_string(), "H.264")], s.codec_pref.clone(), |s, v| s.codec_pref = v, cx), cx))
             .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x"), (2.5, "2.5x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
             .child(row("Normal speed for music videos", "Music videos start at 1x, whatever the default or channel speed is", switch("msp", s.music_normal_speed, |s, v| s.music_normal_speed = v, cx), cx))
+            .child(row("Progress line under the video", "A thin line along the bottom of the picture while the controls are hidden: played, buffered, remaining", switch("pstrip", s.progress_strip, |s, v| s.progress_strip = v, cx), cx))
+            .child(row("Display sync", "Show frames in step with the monitor's refresh (mpv display-resample). Can remove stutter at speeds like 2.5x; uses a little more GPU", switch("dsync", s.display_sync, |s, v| s.display_sync = v, cx), cx))
+            .child(row("Auto-like when watched", "Like a video automatically once 80% of it has played", switch("alw", s.auto_like_watched, |s, v| s.auto_like_watched = v, cx), cx))
+            .child(row("Auto-like subscribed channels", "Like a video from a channel you subscribe to after 15 seconds of playback", switch("als", s.auto_like_subscribed, |s, v| s.auto_like_subscribed = v, cx), cx))
+            .child(row("Remove watched videos from the queue", "A video that was watched past the share below leaves the queue when you start another one", switch("qrw", s.queue_remove_watched, |s, v| s.queue_remove_watched = v, cx), cx))
+            .child(row("Remove watched videos from Watch later", "A video watched past the share below leaves Watch later (here and on YouTube)", switch("wlrw", s.watch_later_remove_watched, |s, v| s.watch_later_remove_watched = v, cx), cx))
+            .child(row(
+                "Preload next videos in the queue",
+                "Find the streams of this many next videos of the queue or playlist ahead, so they start without waiting",
+                self.choice("queue-preload", &[(0u8, "Off"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")], s.queue_preload.min(5), |s, v| s.queue_preload = v, cx),
+                cx,
+            ))
+            .child(row("Counts as watched from", "", self.choice("wpct", &[(50.0f64, "50%"), (60.0, "60%"), (70.0, "70%"), (80.0, "80%"), (90.0, "90%"), (95.0, "95%"), (100.0, "100%")], s.watched_percent, |s, v| s.watched_percent = v, cx), cx))
+            .child(row("Auto-comment", "Write a short comment with the language model below and post it on videos that meet the auto-like rules, once per video", switch("acm", s.auto_comment, |s, v| s.auto_comment = v, cx), cx))
+            .child(row("Language model address", "An OpenAI-compatible endpoint, e.g. Ollama or LM Studio on this PC, or a cloud API", text_field(&self.input("llm_url"), 280., cx), cx))
+            .child(row("Language model name", "", text_field(&self.input("llm_model"), 280., cx), cx))
+            .child(row("Language model key", "", text_field(&self.input("llm_key"), 280., cx), cx))
+            .child(row("Test the language model", "Writes a comment for a sample video with the settings above; nothing is posted", pill("llmt", Some("play"), "Test", cx).on_click(|_, _, cx| {
+                toast(cx, t("Asking the model…"));
+                cx.spawn(async move |cx| {
+                    let r = blocking(|| {
+                        crate::api::llm::write_comment(
+                            "Як працює кеш процесора: L1, L2, L3 простими словами",
+                            "Техно Просто",
+                            "Розбираємо, навіщо процесору кілька рівнів кешу, що таке промах кешу і чому швидкість пам'яті відстає від ядер.",
+                            &["Навіщо кеш".into(), "Рівні L1–L3".into(), "Промах кешу".into(), "Висновки".into()],
+                        )
+                    })
+                    .await;
+                    let _ = cx.update(|cx| match r {
+                        Ok(c) => toast(cx, tf!("The model works: {0}", c)),
+                        Err(e) => toast(cx, tf!("The model failed: {0}", e)),
+                    });
+                })
+                .detach();
+            }), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
-            .child(row("Audio only when the window loses focus", "No picture is decoded while another window is in front; it comes back when you return", switch("aou", s.audio_only_unfocused, |s, v| s.audio_only_unfocused = v, cx), cx))
+            .child(row("Audio only when the window is covered", "No picture is decoded while other windows fully cover this one, or it is minimized; it comes back when it is visible", switch("aou", s.audio_only_unfocused, |s, v| s.audio_only_unfocused = v, cx), cx))
             .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
@@ -1334,7 +1374,8 @@ impl Render for SettingsPage {
         let p = pal(cx);
         let query = settings_search_text(self.search.read(cx).value().trim());
         QUERY.with(|q| *q.borrow_mut() = query.clone());
-        let mut nav = div().flex().flex_col().gap_1().w(px(240.)).flex_none().child(
+        // grows with the longest section name (and the UI size) instead of cutting it
+        let mut nav = div().flex().flex_col().gap_1().min_w(px(240. * f32::from(crate::ui::ui_rem_size()) / 16.)).flex_none().child(
             div()
                 .flex()
                 .items_center()
@@ -1367,7 +1408,7 @@ impl Render for SettingsPage {
                     .when(active, |d| d.bg(p.chip).font_weight(FontWeight::SEMIBOLD))
                     .hover(move |s| s.bg(p.hover))
                     .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
-                    .child(t(name).to_string())
+                    .child(div().whitespace_nowrap().child(t(name).to_string()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = sec;
                         cx.notify();

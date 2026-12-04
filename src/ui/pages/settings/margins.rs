@@ -8,6 +8,18 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// A handle is being dragged: the window draws guide lines where the margins fall.
+static DRAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn margins_dragging() -> bool {
+    DRAGGING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_dragging(on: bool, cx: &mut App) {
+    DRAGGING.store(on, std::sync::atomic::Ordering::Relaxed);
+    cx.refresh_windows();
+}
+
 const PREVIEW_W: f32 = 360.;
 const PREVIEW_H: f32 = 72.;
 /// Where the picture was drawn last, and which handle is being dragged.
@@ -48,6 +60,7 @@ impl MarginEditor {
         let s = store::settings_snapshot();
         let (l, r) = (s.margin_left_pct as f32 / 100., 1. - s.margin_right_pct as f32 / 100.);
         self.dragging.set(Some((f - l).abs() <= (f - r).abs()));
+        set_dragging(true, cx);
         self.apply(x, cx);
     }
 }
@@ -114,11 +127,17 @@ impl SettingsPage {
             })
             .on_mouse_up(MouseButton::Left, {
                 let ed = ed.clone();
-                move |_, _, _| ed.dragging.set(None)
+                move |_, _, cx| {
+                    ed.dragging.set(None);
+                    set_dragging(false, cx);
+                }
             })
             .on_mouse_up_out(MouseButton::Left, {
                 let ed = ed.clone();
-                move |_, _, _| ed.dragging.set(None)
+                move |_, _, cx| {
+                    ed.dragging.set(None);
+                    set_dragging(false, cx);
+                }
             });
         row(
             "Page margins",

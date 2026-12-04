@@ -86,7 +86,7 @@ pub fn pal(cx: &App) -> Pal {
 }
 
 pub fn rem_size_for_scale(scale: f32) -> Pixels {
-    px(16.0 * scale.clamp(0.75, 1.5))
+    px(16.0 * scale.clamp(0.75, 2.0))
 }
 
 pub fn ui_rem_size() -> Pixels {
@@ -303,14 +303,9 @@ pub fn spinner(cx: &App) -> impl IntoElement {
         .justify_center()
         .py_8()
         .child(
-            icon("loader-circle")
-                .size_8()
-                .text_color(p.text2)
-                .with_animation(
-                    "spin",
-                    Animation::new(std::time::Duration::from_millis(900)).repeat(),
-                    |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-                ),
+            // no spin: a repeating animation asks for a new frame every vsync, and that
+            // re-lays-out the whole page that shows it (hundreds of ms on the watch page)
+            icon("loader-circle").size_8().text_color(p.text2),
         )
 }
 
@@ -467,6 +462,7 @@ mod tests {
         assert_eq!(rem_size_for_scale(0.9), px(14.4));
         assert_eq!(rem_size_for_scale(1.0), px(16.0));
         assert_eq!(rem_size_for_scale(1.25), px(20.0));
-        assert_eq!(rem_size_for_scale(2.0), px(24.0));
+        assert_eq!(rem_size_for_scale(2.0), px(32.0));
+        assert_eq!(rem_size_for_scale(3.0), px(32.0));
     }
 }

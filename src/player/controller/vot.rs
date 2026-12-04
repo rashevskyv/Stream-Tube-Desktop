@@ -27,7 +27,7 @@ impl Player {
     /// Turns the translation on as a video starts, when the settings ask for it.
     pub(super) fn auto_start_vot(&mut self, s: &Settings, cx: &mut Context<Self>) {
         let wanted = self.streams.as_ref().is_some_and(|i| {
-            !i.is_live && !i.is_music && (s.vot_auto || (s.vot_fallback && yandex::lacks_dub(i, &dub::dub_prefs(s), &s.vot_lang)))
+            !i.is_live && !i.is_music && !yandex::plays_as_is(i) && (s.vot_auto || (s.vot_fallback && yandex::lacks_dub(i, &dub::dub_prefs(s), &s.vot_lang)))
         });
         if wanted {
             self.toggle_vot(cx);
@@ -106,6 +106,19 @@ impl Player {
         self.load_serial == serial && self.vot_gen == round && matches!(self.vot, Vot::Working(_))
     }
 
+    /// Called on playback time updates: mpv drops the mix when the translation stream
+    /// fails or the video track changes; put it back (checked at most every 10 s).
+    pub(super) fn vot_watchdog(&mut self) {
+        if !matches!(self.vot, Vot::On(_)) || self.loading || self.vot_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.vot_checked = Some(std::time::Instant::now());
+        if self.mpv.as_ref().and_then(|m| m.get_string("lavfi-complex")).is_some_and(|s| s.is_empty()) {
+            eprintln!("[vot] the translation mix was dropped; adding it again");
+            self.apply_vot_mix();
+        }
+    }
+
     /// Mixes the translation over the quieted original (mpv plays one audio track
     /// at a time, so both go through `lavfi-complex`), or takes it out again.
     pub(super) fn apply_vot_mix(&self) {
@@ -130,13 +143,16 @@ fn mix_translation(mpv: &Mpv, url: Option<String>, original: f64) {
     for id in external_audio_tracks(mpv) {
         let _ = mpv.command_sync(&["audio-remove", &id]);
     }
+    let aid = mpv.get_string("aid").filter(|a| a.parse::<u32>().is_ok());
     let Some(url) = url else {
-        // with lavfi-complex gone mpv can be left with no audio track selected
-        if !mpv.get_string("aid").is_some_and(|a| a.parse::<u32>().is_ok()) {
-            mpv.set("aid", "auto");
-        }
+        // with lavfi-complex gone mpv keeps the old aid but plays nothing: select it again
+        mpv.set("aid", "no");
+        mpv.set("aid", aid.as_deref().unwrap_or("auto"));
         return;
     };
+    if aid.is_none() {
+        mpv.set("aid", "auto"); // a failed mix can leave no audio track selected
+    }
     let Some(aid) = mpv.get_string("aid").filter(|a| a.parse::<u32>().is_ok()) else { return };
     let path = mpv.get_string("path");
     if mpv.command_sync(&["audio-add", &url, "auto", "Translation"]).is_err() {
