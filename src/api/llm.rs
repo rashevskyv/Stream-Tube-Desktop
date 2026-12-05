@@ -23,7 +23,7 @@ pub fn write_comment(title: &str, channel: &str, description: &str, chapters: &[
     let body = json!({
         "model": s.llm_model.trim(),
         "messages": [{ "role": "user", "content": prompt }],
-        "temperature": 0.8,
+        // no "temperature": newer models (e.g. Claude 5) reject it, and the default is fine
     });
     let auth = format!("Bearer {}", s.llm_key.trim());
     let headers: Vec<(&str, &str)> = if s.llm_key.trim().is_empty() { vec![] } else { vec![("Authorization", &auth)] };
