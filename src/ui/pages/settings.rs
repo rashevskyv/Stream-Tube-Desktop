@@ -445,6 +445,7 @@ impl SettingsPage {
             let credit = match language {
                 AppLanguage::Azerbaijani => "POMI (MrPOMIDOR4EK)",
                 AppLanguage::Russian => "Kushida",
+                AppLanguage::Vietnamese => "byocao",
                 _ => "",
             };
             (name.to_string(), credit.to_string(), selected, language)
@@ -1084,6 +1085,7 @@ impl SettingsPage {
                     .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
+                    .child(row("Hide members-only videos", "", switch("hmo", s.hide_members_only, |s, v| s.hide_members_only = v, cx), cx))
                     .child(row("Hide comments", "", switch("hc", s.hide_comments, |s, v| s.hide_comments = v, cx), cx))
                     .child(row("Hide related videos", "", switch("hr", s.hide_related, |s, v| s.hide_related = v, cx), cx))
                     .child(row("Hide description", "", switch("hd", s.hide_description, |s, v| s.hide_description = v, cx), cx))
@@ -1101,7 +1103,35 @@ impl SettingsPage {
             )
             .child(
                 card(cx)
-                    .child(row("Blocked channels", "", div(), cx))
+                    .child(row(
+                        "Blocked channels",
+                        "",
+                        pill("imp-freetube-hidden", Some("upload"), "Import from FreeTube", cx).on_click(|_, _, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some(t("Choose FreeTube's settings.db").into()),
+                            });
+                            cx.spawn(async move |cx| {
+                                if let Ok(Ok(Some(paths))) = rx.await {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        let res = blocking(move || crate::import::import_freetube_blocked_channels(&path)).await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(n) if n > 0 => {
+                                                toast(cx, tf!("Imported {0} blocked channels", n));
+                                                cx.refresh_windows();
+                                            }
+                                            Ok(_) => toast(cx, t("No new blocked channels in this file")),
+                                            Err(e) => toast(cx, tf!("Import failed: {0}", e)),
+                                        });
+                                    }
+                                }
+                            })
+                            .detach();
+                        }),
+                        cx,
+                    ))
                     .child(div().py_2().child(if s.blocked_channels.is_empty() { div().text_xs().text_color(p.text2).child(t("None")).into_any_element() } else { chans.into_any_element() })),
             )
             .child(
@@ -1307,7 +1337,9 @@ impl SettingsPage {
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({
                 use crate::updater::Status;
-                let status = cx.default_global::<crate::updater::Updates>().status.clone();
+                // read, not `default_global`: that counts as a change, and every
+                // observer re-rendering this redrew the window on every frame
+                let status = cx.try_global::<crate::updater::Updates>().map(|u| u.status.clone()).unwrap_or(Status::Idle);
                 let text = match &status {
                     Status::Idle => t("Pre-releases included").to_string(),
                     Status::Checking => t("Checking…").to_string(),

@@ -151,6 +151,7 @@ pub struct HomePage {
     continuation: Option<String>,
     loading_more: bool,
     scroll: ListState,
+    chip_scroll: ScrollHandle,
     rows: Arc<Vec<FeedRow>>,
     row_size: (Pixels, Pixels),
     serial: u64,
@@ -241,6 +242,7 @@ impl HomePage {
             continuation: None,
             loading_more: false,
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
+            chip_scroll: ScrollHandle::new(),
             rows: Arc::default(),
             row_size: (px(0.), px(0.)),
             serial: 0,
@@ -332,7 +334,8 @@ impl HomePage {
                         // only the subscriptions: popular videos from unrelated channels mixed
                         // in here read as random videos in the feed
                         let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
-                        return Ok((freshen(items), None));
+                        // newest first, but one channel that uploads a lot doesn't fill the screen (#309)
+                        return Ok((freshen(crate::recommend::spread_by_channel(items)), None));
                     }
                     // no subscriptions: popular from several categories, interleaved
                     let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
@@ -497,7 +500,7 @@ impl Render for HomePage {
         let rem = window.rem_size();
         let width = content_width(cx);
         let (columns, card_width) = grid_columns(width, 300.0, rem);
-        let mut chips = div().flex().gap_3().py_3().px_6().bg(p.bg).child(
+        let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
                 if crate::api::auth::signed_in() || crate::api::web::connected() || !store::subscriptions().is_empty() {
@@ -513,27 +516,36 @@ impl Render for HomePage {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.chip = 0;
                     this.load(cx);
-                })),
+                }))
+                .into_any_element(),
+        ];
+        chips.push(
+            chip("chip-recent", t("Recently uploaded"), self.chip == RECENT, cx)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.chip = RECENT;
+                    this.load(cx);
+                }))
+                .into_any_element(),
         );
-        chips = chips.child(chip("chip-recent", t("Recently uploaded"), self.chip == RECENT, cx).on_click(cx.listener(|this, _, _, cx| {
-            this.chip = RECENT;
-            this.load(cx);
-        })));
         if !s.hide_explore {
             for (i, (name, _)) in EXPLORE.iter().enumerate() {
-                chips = chips.child(chip(SharedString::from(format!("chip-{i}")), t(name), self.chip == i + 1, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.chip = i + 1;
-                        this.load(cx);
-                    },
-                )));
+                chips.push(
+                    chip(SharedString::from(format!("chip-{i}")), t(name), self.chip == i + 1, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.chip = i + 1;
+                            this.load(cx);
+                        }))
+                        .into_any_element(),
+                );
             }
         }
         if self.chip == MUSIC_CHIP {
             let on = crate::ui::music::on(cx);
-            chips = chips.child(div().flex_1()).child(
+            chips.push(div().flex_1().into_any_element());
+            chips.push(
                 chip("chip-music-mode", t(if on { "Leave music mode" } else { "Music mode" }), on, cx)
-                    .on_click(move |_, _, cx| crate::ui::music::set(!on, cx)),
+                    .on_click(move |_, _, cx| crate::ui::music::set(!on, cx))
+                    .into_any_element(),
             );
         }
         let message = |content: AnyElement| {
@@ -572,7 +584,7 @@ impl Render for HomePage {
             .flex()
             .flex_col()
             .on_scroll(|e, _, cx| crate::ui::cards::zoom_grid(e, cx))
-            .child(chips.overflow_hidden())
+            .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }
 }
