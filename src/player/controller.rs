@@ -135,6 +135,8 @@ pub struct Player {
     vot_checked: Option<std::time::Instant>,
     /// the video waits, paused, for its automatic voice-over translation
     pub vot_hold: bool,
+    /// the queue is the Watch later playlist: removing an entry takes it out of Watch later too
+    pub queue_is_watch_later: bool,
     /// the queue order before the first sort, so "order added" can bring it back
     queue_added: Option<Vec<String>>,
     probe_at: std::time::Instant,
@@ -294,6 +296,7 @@ impl Player {
             wl_removed: None,
             vot_checked: None,
             vot_hold: false,
+            queue_is_watch_later: false,
             queue_added: None,
             probe_at: std::time::Instant::now(),
             history_report: None,
@@ -803,6 +806,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         self.queue_serial += 1;
+        self.queue_is_watch_later = false; // the playlist page sets it after this call
         let serial = self.queue_serial;
         self.queue = videos;
         self.queue_pos = Some(start_idx);
@@ -859,6 +863,7 @@ impl Player {
 
     pub fn replace_queue(&mut self, queue: Vec<VideoItem>, pos: Option<usize>) {
         self.queue_serial += 1;
+        self.queue_is_watch_later = false;
         self.queue = queue;
         self.queue_pos = pos;
         self.queue_shuffle = false;

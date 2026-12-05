@@ -362,6 +362,7 @@ impl PlaylistPage {
         let first = q[idx].id.clone();
         let continuation = self.continuation.clone();
         let authed = self.authed;
+        let watch_later = self.is_watch_later();
         if continuation.is_some() {
             // Hand off remaining pages to the player so both do not fetch in parallel.
             self.load_serial += 1;
@@ -369,6 +370,7 @@ impl PlaylistPage {
         }
         player(cx).update(cx, |p, cx| {
             p.set_playlist_queue(q, idx, continuation, authed, shuffle, cx);
+            p.queue_is_watch_later = watch_later;
         });
         let list = if shuffle { None } else { Some(self.playlist_param()) };
         navigate(Route::Watch { id: first, playlist: list, start: None }, window, cx);

@@ -62,6 +62,22 @@ impl Player {
 }
 
 impl Player {
+    /// Takes a queue entry out; when the queue is Watch later, out of Watch later too.
+    pub fn remove_queue_item(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.queue.len() {
+            return;
+        }
+        let v = self.queue.remove(i);
+        if let Some(cur) = self.queue_pos.filter(|c| *c > i) {
+            self.queue_pos = Some(cur - 1);
+        }
+        if self.queue_is_watch_later {
+            crate::ui::cards::remove_from_watch_later_now(&v, cx);
+        }
+        cx.emit(PlayerEvent::QueueChanged);
+        cx.notify();
+    }
+
     /// Moves a queue entry; the playing video keeps playing.
     pub fn move_queue_item(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         if from == to || from >= self.queue.len() || to >= self.queue.len() {

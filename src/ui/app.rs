@@ -1731,10 +1731,14 @@ impl AppView {
         if stale {
             // put back this tab's queue (the watch page keeps a queue its video is in)
             // and carry on where it left off
-            if let (Route::Watch { id, start, .. }, Some((vid, queue, pos, time))) = (&mut self.route, next.playback) {
+            if let (Route::Watch { id, start, playlist }, Some((vid, queue, pos, time))) = (&mut self.route, next.playback) {
                 if *id == vid {
                     if queue.iter().any(|v| v.id == vid) {
-                        player(cx).update(cx, |p, _| p.replace_queue(queue, pos));
+                        let wl = playlist.as_deref() == Some("WL");
+                        player(cx).update(cx, |p, _| {
+                            p.replace_queue(queue, pos);
+                            p.queue_is_watch_later = wl;
+                        });
                     }
                     if time > 1.0 {
                         *start = Some(time);

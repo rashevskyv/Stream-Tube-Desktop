@@ -138,8 +138,9 @@ impl WatchPage {
                     // keep current queue position
                 } else if let Some(pos) = p.queue.iter().position(|v| v.id == id) {
                     p.queue_pos = Some(pos);
-                } else if let Some((_, _, items)) = &local_playlist {
+                } else if let Some((_, name, items)) = &local_playlist {
                     p.replace_queue(items.clone(), items.iter().position(|v| v.id == id));
+                    p.queue_is_watch_later = name == "Watch later";
                 } else {
                     p.reset_queue();
                 }
@@ -1576,15 +1577,7 @@ impl WatchPage {
             } else {
                 let plr = pl.clone();
                 vec![crate::ui::app::MenuItem::new("list-x", translate("Remove from queue"), move |_, cx| {
-                    plr.update(cx, |p, cx| {
-                        if i < p.queue.len() {
-                            p.queue.remove(i);
-                            if let Some(cur) = p.queue_pos.filter(|c| *c > i) {
-                                p.queue_pos = Some(cur - 1);
-                            }
-                            cx.notify();
-                        }
-                    })
+                    plr.update(cx, |p, cx| p.remove_queue_item(i, cx))
                 })]
             };
             let (plx, plm) = (pl.clone(), pl.clone());
@@ -1630,15 +1623,7 @@ impl WatchPage {
                         d.child(
                             div().flex_none().self_stretch().flex().flex_col().justify_end().child(
                                 icon_button(SharedString::from(format!("qx-{i}")), "x", cx).size_7().on_click(move |_, _, cx| {
-                                    plx.update(cx, |p, cx| {
-                                        if i < p.queue.len() {
-                                            p.queue.remove(i);
-                                            if let Some(cur) = p.queue_pos.filter(|c| *c > i) {
-                                                p.queue_pos = Some(cur - 1);
-                                            }
-                                            cx.notify();
-                                        }
-                                    })
+                                    plx.update(cx, |p, cx| p.remove_queue_item(i, cx))
                                 }),
                             ),
                         )
