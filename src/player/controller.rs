@@ -133,6 +133,8 @@ pub struct Player {
     wl_removed: Option<String>,
     /// when the voice-over mix was last checked to still be in place
     vot_checked: Option<std::time::Instant>,
+    /// the video waits, paused, for its automatic voice-over translation
+    pub vot_hold: bool,
     /// the queue order before the first sort, so "order added" can bring it back
     queue_added: Option<Vec<String>>,
     probe_at: std::time::Instant,
@@ -291,6 +293,7 @@ impl Player {
             auto_liked: None,
             wl_removed: None,
             vot_checked: None,
+            vot_hold: false,
             queue_added: None,
             probe_at: std::time::Instant::now(),
             history_report: None,
@@ -459,6 +462,11 @@ impl Player {
             }
         };
         opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
+        // STREAMTUBE_MPV_LOG=<file>: mpv's own log, for playback problems (track choice, HLS errors)
+        if let Some(log) = std::env::var_os("STREAMTUBE_MPV_LOG").filter(|l| !l.is_empty()) {
+            opts_owned.push(("log-file".into(), log.to_string_lossy().into_owned()));
+            opts_owned.push(("msg-level".into(), "all=v,demux=debug,ffmpeg=debug".into()));
+        }
         // the software renderer has no window to ask, so tell mpv the monitor rate for display sync
         if let Some(hz) = s.display_sync.then(crate::display::refresh_hz).flatten() {
             opts_owned.push(("display-fps-override".into(), hz.to_string()));
@@ -602,6 +610,10 @@ impl Player {
                 self.loading = false;
                 self.eof = false;
                 self.apply_caption();
+                if self.retry_without_audio(cx) {
+                    return;
+                }
+                self.vot_hold_update(cx);
                 // a new file drops the added translation track: add it again
                 self.apply_vot_mix();
                 cx.emit(PlayerEvent::Loaded);
@@ -1112,6 +1124,7 @@ impl Player {
         self.heatmap.clear();
         self.annotations = Arc::new(Vec::new());
         self.vot = Vot::Off;
+        self.vot_hold = false;
         self.auto.reset();
         self.ambient = None;
         self.auto_crop = Default::default();
@@ -1604,6 +1617,27 @@ impl Player {
         self.load_current(Some(t), true, cx);
     }
 
+    /// For some videos YouTube answers 404 for every HLS audio rendition (the dubs and
+    /// the original): mpv then plays the picture with no sound. Take yt-dlp's streams instead.
+    fn retry_without_audio(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(mpv), Some(info)) = (self.mpv.as_ref(), self.streams.as_ref()) else { return false };
+        if !info.hls_only || info.is_live || self.fallback_tried {
+            return false;
+        }
+        let count = mpv.get_string("track-list/count").and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+        if (0..count).any(|i| mpv.get_string(&format!("track-list/{i}/type")).as_deref() == Some("audio")) {
+            return false;
+        }
+        eprintln!("[player] the HLS stream has no audio track; trying yt-dlp");
+        if let Some(t) = mpv.get_string("time-pos").and_then(|t| t.parse::<f64>().ok()) {
+            self.time = t; // fallback_to_ytdlp resumes from here
+        }
+        self.set_paused(true, cx); // no silent playback while yt-dlp looks; the new load resumes
+        self.loading = true;
+        self.fallback_to_ytdlp(cx);
+        true
+    }
+
     pub fn set_audio_track(&mut self, lang: Option<String>, cx: &mut Context<Self>) {
         self.audio_track = lang;
         let t = self.time;
@@ -1735,6 +1769,9 @@ impl Player {
             if let Some(position) = self.updated_position_while_paused() {
                 self.seek_to(position);
             }
+        }
+        if !p {
+            self.vot_hold = false; // the user chose to play without waiting for the translation
         }
         if let Some(m) = &self.mpv {
             m.set_flag("pause", p);

@@ -2,6 +2,7 @@
 //! (`crate::api::vot`) and mixes it over the quieted original in mpv.
 use super::Player;
 use crate::api::{dub, vot::{self as yandex, Poll}};
+use crate::i18n::tf;
 use crate::player::mpv::Mpv;
 use crate::store::{self, Settings};
 use crate::ui::blocking;
@@ -30,8 +31,48 @@ impl Player {
             !i.is_live && !i.is_music && !yandex::plays_as_is(i) && (s.vot_auto || (s.vot_fallback && yandex::lacks_dub(i, &dub::dub_prefs(s), &s.vot_lang)))
         });
         if wanted {
+            self.vot_hold = true;
             self.toggle_vot(cx);
         }
+    }
+
+    /// While an automatic translation is on its way the video waits for it, paused.
+    /// A Watch later video in a queue gives its place to the next one instead.
+    pub(super) fn vot_hold_update(&mut self, cx: &mut Context<Self>) {
+        if !self.vot_hold {
+            return;
+        }
+        match self.vot {
+            Vot::Working(wait) => {
+                // Some(_): Yandex answered "not ready yet"; None: the first request is still out
+                if wait.is_some() && self.let_next_play_first(cx) {
+                    return;
+                }
+                if !self.paused {
+                    self.set_paused(true, cx);
+                }
+            }
+            _ => {
+                self.vot_hold = false;
+                if self.paused {
+                    self.set_paused(false, cx);
+                }
+            }
+        }
+    }
+
+    /// Swaps the current Watch later video with the next queue entry and plays that one;
+    /// Yandex keeps rendering the translation meanwhile.
+    fn let_next_play_first(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(pos), Some(v)) = (self.queue_pos, self.video.clone()) else { return false };
+        if pos + 1 >= self.queue.len() || self.queue[pos].id != v.id || !store::in_watch_later(&v.id) {
+            return false;
+        }
+        self.queue.swap(pos, pos + 1);
+        crate::ui::toast(cx, tf!("The translation of \"{0}\" is not ready yet: the next video plays first", v.title));
+        self.play_queue_index(pos, cx);
+        cx.emit(super::PlayerEvent::QueueChanged);
+        true
     }
 
     /// Picks the translation language and starts (or restarts) the translation in it.
@@ -58,6 +99,7 @@ impl Player {
         if self.vot_active() {
             self.vot = Vot::Off;
             self.apply_vot_mix();
+            self.vot_hold_update(cx);
             cx.notify();
             return;
         }
@@ -87,6 +129,7 @@ impl Player {
                         if matches!(next, Vot::On(_)) {
                             p.apply_vot_mix();
                         }
+                        p.vot_hold_update(cx);
                         cx.notify();
                         true
                     })
@@ -139,15 +182,22 @@ impl Player {
 /// Drops any earlier translation track, then (with a `url`) adds the translation
 /// and plays it over the original turned down to `original` (0–1).
 fn mix_translation(mpv: &Mpv, url: Option<String>, original: f64) {
+    let externals = external_audio_tracks(mpv);
+    let had_mix = !externals.is_empty() || mpv.get_string("lavfi-complex").is_some_and(|s| !s.is_empty());
     mpv.set("lavfi-complex", "");
-    for id in external_audio_tracks(mpv) {
+    for id in externals {
         let _ = mpv.command_sync(&["audio-remove", &id]);
     }
     let aid = mpv.get_string("aid").filter(|a| a.parse::<u32>().is_ok());
     let Some(url) = url else {
-        // with lavfi-complex gone mpv keeps the old aid but plays nothing: select it again
-        mpv.set("aid", "no");
-        mpv.set("aid", aid.as_deref().unwrap_or("auto"));
+        // with lavfi-complex gone mpv keeps the old aid but plays nothing: select it again,
+        // only when a mix was actually removed (a plain file load must keep its audio as it is)
+        if had_mix {
+            mpv.set("aid", "no");
+            mpv.set("aid", aid.as_deref().unwrap_or("auto"));
+        } else if aid.is_none() {
+            mpv.set("aid", "auto");
+        }
         return;
     };
     if aid.is_none() {

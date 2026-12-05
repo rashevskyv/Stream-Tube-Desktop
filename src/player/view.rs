@@ -774,6 +774,50 @@ impl Render for PlayerView {
             );
         }
 
+        // the video waits for its voice-over translation
+        let pl = self.player.read(cx);
+        if let (true, crate::player::controller::Vot::Working(wait)) = (pl.vot_hold, pl.vot.clone()) {
+            let pp = self.player.clone();
+            let text = match wait {
+                Some(s) => format!("{} (~{s} s)", translate("Waiting for the translation…")),
+                None => translate("Waiting for the translation…").to_string(),
+            };
+            root = root.child(
+                div()
+                    .id("vot-wait")
+                    .absolute()
+                    .left_4()
+                    .bottom(px(84.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .bg(hsla(0., 0., 0., 0.75))
+                    .border_1()
+                    .border_color(hsla(0., 0., 1., 0.3))
+                    .text_color(white())
+                    .text_sm()
+                    .child(icon("languages").size_4().text_color(white()))
+                    .child(text)
+                    .child(
+                        div()
+                            .id("vot-wait-play")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(hsla(0., 0., 1., 0.15))
+                            .cursor_pointer()
+                            .child(translate("Play without translation"))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                pp.update(cx, |p, cx| p.set_paused(false, cx))
+                            }),
+                    ),
+            );
+        }
+
         if self.player.read(cx).show_stats {
             root = root.child(self.render_stats(cx));
         }

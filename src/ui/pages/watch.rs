@@ -1609,7 +1609,8 @@ impl WatchPage {
                             .on_drag(QueueDrag(i), move |_, _, _, cx| cx.new(|_| QueueDragView(drag_title.clone()))),
                     )
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
-                    .child(compact_row_with(
+                    // flex_1 + min_w_0: the row shares the width, so the cross after it stays on screen
+                    .child(div().flex_1().min_w_0().child(compact_row_with(
                         v,
                         pos == Some(i),
                         Some(Arc::new(move |_, cx: &mut App| {
@@ -1623,7 +1624,7 @@ impl WatchPage {
                         })),
                         extra,
                         cx,
-                    ))
+                    )))
                     // the playing video stays: removing it would leave the queue without a position
                     .when(pos != Some(i), |d| {
                         d.child(
