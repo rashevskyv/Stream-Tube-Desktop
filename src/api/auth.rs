@@ -87,11 +87,22 @@ fn persist(s: &Option<Stored>) {
     }
 }
 
-pub fn signed_in() -> bool {
+pub fn has_stored_account() -> bool {
     state().lock().as_ref().map(|s| !s.refresh_token.is_empty()).unwrap_or(false)
 }
 
+pub fn stored_account() -> Option<Account> {
+    state().lock().as_ref().and_then(|s| s.account.clone())
+}
+
+pub fn signed_in() -> bool {
+    !crate::incognito::active() && has_stored_account()
+}
+
 pub(crate) fn session_identity() -> Option<Arc<()>> {
+    if crate::incognito::active() {
+        return None;
+    }
     state()
         .lock()
         .as_ref()
@@ -104,10 +115,14 @@ pub(crate) fn is_current_session(session: &Arc<()>) -> bool {
 }
 
 pub fn account() -> Option<Account> {
-    state().lock().as_ref().and_then(|s| s.account.clone())
+    if crate::incognito::active() {
+        return None;
+    }
+    stored_account()
 }
 
 pub fn sign_out() {
+    crate::incognito::set(false);
     let mut s = state().lock();
     *s = None;
     persist(&s);
@@ -166,6 +181,7 @@ pub struct LoginGrant {
 impl LoginGrant {
     /// Activate only after the caller confirms this sign-in attempt is still open.
     pub fn activate(self) -> Account {
+        crate::incognito::set(false);
         let mut active = state().lock();
         *active = Some(Stored {
             access_token: self.access_token,
@@ -218,6 +234,9 @@ pub fn poll_login(dc: &DeviceCode) -> Result<PollResult> {
 
 /// A valid access token, refreshed when needed.
 pub fn access_token() -> Option<String> {
+    if crate::incognito::active() {
+        return None;
+    }
     let cur = state().lock().clone()?;
     access_token_for(cur)
 }
@@ -295,17 +314,26 @@ pub(super) struct HistorySession {
 
 impl HistorySession {
     pub(super) fn current() -> Option<Self> {
+        if crate::incognito::active() {
+            return None;
+        }
         let active = state().lock();
         let s = active.as_ref().filter(|s| !s.refresh_token.is_empty())?;
         Some(Self { identity: s.session.clone(), key: s.history_key? })
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        if crate::incognito::active() {
+            return None;
+        }
         let active = state().lock();
         active.as_ref().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).map(|_| f())
     }
 
     pub(super) fn access_token(&self) -> Result<String> {
+        if crate::incognito::active() {
+            return Err(anyhow!("not signed in"));
+        }
         let session = state().lock().as_ref().filter(|s| Arc::ptr_eq(&s.session, &self.identity)).cloned();
         session.and_then(access_token_for).ok_or_else(|| anyhow!("not signed in"))
     }
@@ -458,7 +486,7 @@ pub fn home() -> Result<Page> {
 /// local search history. YouTube offers them as the suggestions for an empty
 /// query when the request is signed in; signed out the list is empty.
 pub fn sync_search_history() -> Result<usize> {
-    if !crate::store::settings_snapshot().search_history_enabled {
+    if crate::incognito::active() || !crate::store::settings_snapshot().search_history_enabled {
         return Ok(0);
     }
     let session = HistorySession::current().ok_or_else(|| anyhow!("not signed in"))?;

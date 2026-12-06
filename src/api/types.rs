@@ -258,6 +258,27 @@ impl Storyboard {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndScreenTarget {
+    Video { id: String, playlist_id: Option<String> },
+    Playlist { id: String, video_id: Option<String> },
+    Channel { id: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct EndScreenElement {
+    pub style: String,
+    pub title: String,
+    pub image: Option<String>,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub aspect_ratio: f32,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub target: Option<EndScreenTarget>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
     pub id: String,
@@ -280,10 +301,14 @@ pub struct StreamInfo {
     /// Default caption track index for the original audio track, if reported by YouTube.
     pub default_caption_index: Option<usize>,
     pub storyboard: Option<Storyboard>,
+    /// YouTube's static loudness offset in dB: positive when the track is louder
+    /// than the playback reference and should be turned down.
+    pub loudness_db: Option<f64>,
     pub source: &'static str,
     /// Play `hls_url` (through the proxy); `video` then only lists the HLS
     /// variants so the quality menu has something to offer.
     pub hls_only: bool,
+    pub endscreen: Vec<EndScreenElement>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

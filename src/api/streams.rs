@@ -892,6 +892,92 @@ fn extract_innertube_original_lang(r: &Value) -> Option<String> {
     None
 }
 
+fn parse_endscreen(r: &Value) -> Vec<EndScreenElement> {
+    let Some(elements) = r.pointer("/endscreen/endscreenRenderer/elements").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in elements {
+        let Some(el) = item.get("endscreenElementRenderer") else { continue };
+        let style = s(el, "/style").unwrap_or_default();
+        let left = el.get("left").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let top = el.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let width = el.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let aspect_ratio = el.get("aspectRatio").and_then(Value::as_f64).unwrap_or(16.0 / 9.0) as f32;
+        let start_ms = el.get("startMs").and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64())).unwrap_or(0.0);
+        let end_ms = el.get("endMs").and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64())).unwrap_or(0.0);
+        if width <= 0.0 || end_ms <= start_ms {
+            continue;
+        }
+        let title = el.get("title").map(text).unwrap_or_default();
+        let image = el
+            .pointer("/image/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|ts| ts.last())
+            .and_then(|t| s(t, "/url"));
+        let target = if let Some(vid) = s(el, "/endpoint/watchEndpoint/videoId") {
+            let pid = s(el, "/endpoint/watchEndpoint/playlistId");
+            if style == "PLAYLIST" {
+                pid.map(|id| EndScreenTarget::Playlist { id, video_id: Some(vid) })
+            } else {
+                Some(EndScreenTarget::Video { id: vid, playlist_id: pid })
+            }
+        } else if let Some(pid) = s(el, "/endpoint/watchPlaylistEndpoint/playlistId") {
+            Some(EndScreenTarget::Playlist { id: pid, video_id: None })
+        } else if let Some(cid) = s(el, "/endpoint/browseEndpoint/browseId") {
+            if cid.starts_with("VL") {
+                Some(EndScreenTarget::Playlist { id: cid.trim_start_matches("VL").to_string(), video_id: None })
+            } else {
+                Some(EndScreenTarget::Channel { id: cid })
+            }
+        } else {
+            None
+        };
+        if target.is_none() {
+            continue;
+        }
+        out.push(EndScreenElement {
+            style,
+            title,
+            image,
+            left,
+            top,
+            width,
+            aspect_ratio: aspect_ratio.max(0.25),
+            start_secs: start_ms / 1000.0,
+            end_secs: end_ms / 1000.0,
+            target,
+        });
+    }
+    out
+}
+
+/// Fetches end-screen cards from the web player endpoint when the stream client
+/// didn't include them (#334).
+pub fn fetch_endscreen(video_id: &str) -> Vec<EndScreenElement> {
+    let s = crate::store::settings_snapshot();
+    let body = json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "context": { "client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20260101.00.00",
+            "hl": s.language,
+            "gl": s.region,
+        }},
+    });
+    let headers = [
+        ("User-Agent", crate::api::http::BROWSER_UA),
+        ("X-YouTube-Client-Name", "1"),
+        ("X-YouTube-Client-Version", "2.20260101.00.00"),
+        ("Origin", "https://www.youtube.com"),
+    ];
+    http::post_json("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", &body, &headers)
+        .map(|r| parse_endscreen(&r))
+        .unwrap_or_default()
+}
+
 fn parse_player(r: &Value) -> StreamInfo {
     let vd = r.get("videoDetails").cloned().unwrap_or(Value::Null);
     let sd = r.get("streamingData").cloned().unwrap_or(Value::Null);
@@ -905,6 +991,8 @@ fn parse_player(r: &Value) -> StreamInfo {
         description: s(&vd, "/shortDescription").unwrap_or_default(),
         is_live: vd.get("isLive").and_then(Value::as_bool).unwrap_or(false),
         hls_url: s(&sd, "/hlsManifestUrl"),
+        loudness_db: r.pointer("/playerConfig/audioConfig/loudnessDb").and_then(Value::as_f64),
+        endscreen: parse_endscreen(r),
         ..Default::default()
     };
     info.is_music = s(r, "/microformat/playerMicroformatRenderer/category").as_deref() == Some("Music") || info.author.ends_with(" - Topic");
@@ -1445,6 +1533,17 @@ mod tests {
             println!("downloaded {} bytes of itag {}", bytes.len(), v.itag);
             assert!(bytes.len() > 500_000);
         }
+    }
+
+    #[test]
+    fn reads_static_loudness_from_player_config() {
+        let r = serde_json::json!({
+            "playerConfig": {"audioConfig": {"loudnessDb": 7.57, "perceptualLoudnessDb": -13.43}},
+            "streamingData": {"adaptiveFormats": [], "formats": []}
+        });
+        assert_eq!(parse_player(&r).loudness_db, Some(7.57));
+        let r = serde_json::json!({"playerConfig": {"audioConfig": {}}, "streamingData": {}});
+        assert_eq!(parse_player(&r).loudness_db, None);
     }
 
     #[test]

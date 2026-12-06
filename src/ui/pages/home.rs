@@ -55,6 +55,9 @@ const CACHE_VERSION: i64 = 2;
 /// The home feed from the last session, shown at once when the app starts while
 /// the new one loads. Kept for three days.
 fn cached_home() -> Option<Vec<Item>> {
+    if crate::incognito::active() {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(&store::kv_get("home_cache")?).ok()?;
     if v.get("version").and_then(serde_json::Value::as_i64) != Some(CACHE_VERSION)
         || v.get("source")?.as_str()? != feed_source()
@@ -67,6 +70,9 @@ fn cached_home() -> Option<Vec<Item>> {
 }
 
 fn save_home(items: &[Item]) {
+    if crate::incognito::active() {
+        return;
+    }
     let v = serde_json::json!({
         "version": CACHE_VERSION,
         "source": feed_source(),
@@ -112,7 +118,7 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
     if crate::api::auth::signed_in() {
         add(crate::api::auth::subscriptions_feed());
     }
-    if !store::subscriptions().is_empty() {
+    if !crate::incognito::active() && !store::subscriptions().is_empty() {
         let (feed, _) = crate::feed::cached_feed(None);
         videos.extend(feed.into_iter().take(150));
     }
@@ -267,7 +273,7 @@ impl HomePage {
         let chip = self.chip;
         // at startup, show the last feed right away instead of a spinner
         let mut from_cache = false;
-        if chip == 0 && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if chip == 0 && !crate::incognito::active() && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if let Some(items) = cached_home() {
                 self.items = Load::Ready(Arc::new(items));
                 from_cache = true;
@@ -324,18 +330,20 @@ impl HomePage {
                     return Ok((recently_uploaded()?, None));
                 }
                 if chip == 0 {
-                    let subs = store::subscriptions();
-                    if !subs.is_empty() {
-                        let (mut feed, oldest) = crate::feed::cached_feed(None);
-                        let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);
-                        if feed.is_empty() || stale {
-                            feed = crate::feed::refresh(None, |_, _| {}).0;
+                    if !crate::incognito::active() {
+                        let subs = store::subscriptions();
+                        if !subs.is_empty() {
+                            let (mut feed, oldest) = crate::feed::cached_feed(None);
+                            let stale = oldest.map(|o| crate::api::json::now() - o > 3600).unwrap_or(true);
+                            if feed.is_empty() || stale {
+                                feed = crate::feed::refresh(None, |_, _| {}).0;
+                            }
+                            // only the subscriptions: popular videos from unrelated channels mixed
+                            // in here read as random videos in the feed
+                            let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
+                            // newest first, but one channel that uploads a lot doesn't fill the screen (#309)
+                            return Ok((freshen(crate::recommend::spread_by_channel(items)), None));
                         }
-                        // only the subscriptions: popular videos from unrelated channels mixed
-                        // in here read as random videos in the feed
-                        let items: Vec<Item> = feed.into_iter().take(80).map(Item::Video).collect();
-                        // newest first, but one channel that uploads a lot doesn't fill the screen (#309)
-                        return Ok((freshen(crate::recommend::spread_by_channel(items)), None));
                     }
                     // no subscriptions: popular from several categories, interleaved
                     let lists: Vec<Vec<Item>> = std::thread::scope(|s| {
@@ -503,7 +511,7 @@ impl Render for HomePage {
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
-                if crate::api::auth::signed_in() || crate::api::web::connected() || !store::subscriptions().is_empty() {
+                if !crate::incognito::active() && (crate::api::auth::signed_in() || crate::api::web::connected() || !store::subscriptions().is_empty()) {
                     t("All")
                 } else if crate::recommend::available() {
                     t("For you")
@@ -519,14 +527,16 @@ impl Render for HomePage {
                 }))
                 .into_any_element(),
         ];
-        chips.push(
-            chip("chip-recent", t("Recently uploaded"), self.chip == RECENT, cx)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.chip = RECENT;
-                    this.load(cx);
-                }))
-                .into_any_element(),
-        );
+        if !crate::incognito::active() {
+            chips.push(
+                chip("chip-recent", t("Recently uploaded"), self.chip == RECENT, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chip = RECENT;
+                        this.load(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if !s.hide_explore {
             for (i, (name, _)) in EXPLORE.iter().enumerate() {
                 chips.push(
