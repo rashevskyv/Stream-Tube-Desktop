@@ -111,6 +111,8 @@ pub struct Settings {
     // Privacy
     pub history_enabled: bool,
     pub search_history_enabled: bool,
+    /// the History page leaves Shorts out of its lists
+    pub history_hide_shorts: bool,
     /// look for a new version on GitHub at startup
     pub check_updates: bool,
     // Subscriptions
@@ -303,6 +305,7 @@ impl Default for Settings {
             hidden_videos: Vec::new(),
             history_enabled: true,
             search_history_enabled: true,
+            history_hide_shorts: false,
             check_updates: true,
             feed_source: "full".into(),
             feed_include_shorts: false,
@@ -1100,6 +1103,7 @@ fn merge_remote_history(
         let mut save = tx.prepare(
             "INSERT INTO history(video_id, json, watched_at, progress, duration) VALUES (?1, ?2, ?3, COALESCE(?4, 0), ?5)
              ON CONFLICT(video_id) DO UPDATE SET progress=COALESCE(?4, history.progress),
+                 json=CASE WHEN json_extract(excluded.json, '$.is_short') THEN json_set(history.json, '$.is_short', json('true')) ELSE history.json END,
                  duration=CASE WHEN history.duration > 0 THEN history.duration ELSE excluded.duration END",
         )?;
         for (index, entry) in entries.iter().enumerate() {

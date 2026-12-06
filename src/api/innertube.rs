@@ -289,9 +289,15 @@ fn parse_video_renderer(r: &Value) -> Option<VideoItem> {
         .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail")
         .or_else(|| r.get("channelThumbnail"))
         .and_then(small_thumb);
-    let is_short = r
-        .pointer("/navigationEndpoint/reelWatchEndpoint")
-        .is_some();
+    let is_short = find(r, "reelWatchEndpoint").is_some()
+        || r.pointer("/navigationEndpoint/commandMetadata/webCommandMetadata/url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("/shorts/"))
+        || r.get("thumbnailOverlays").and_then(Value::as_array).is_some_and(|o| {
+            o.iter().any(|x| {
+                x.pointer("/thumbnailOverlayTimeStatusRenderer/style").and_then(Value::as_str) == Some("SHORTS")
+            })
+        });
     Some(VideoItem {
         thumbnail: r.get("thumbnail").and_then(best_thumb).unwrap_or_else(|| default_thumb(&id)),
         compact_thumbnail: r.get("thumbnail").and_then(compact_thumb),
@@ -441,7 +447,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
     }
     match ctype {
         "LOCKUP_CONTENT_TYPE_VIDEO" | "LOCKUP_CONTENT_TYPE_MUSIC" | "LOCKUP_CONTENT_TYPE_SHORT" => {
-            let is_short = ctype == "LOCKUP_CONTENT_TYPE_SHORT";
+            let is_short = ctype == "LOCKUP_CONTENT_TYPE_SHORT" || find(l, "reelWatchEndpoint").is_some();
             let is_live = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("live"));
             let is_upcoming = badge_texts.iter().any(|b| b.eq_ignore_ascii_case("upcoming"));
             let duration_text = badge_texts.iter().find(|b| parse_duration(b).is_some()).cloned();

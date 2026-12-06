@@ -152,9 +152,10 @@ impl HistoryPage {
             }
             Some(Load::Ready(videos)) => {
                 let ql = q.to_lowercase();
+                let hide_shorts = store::settings_snapshot().history_hide_shorts;
                 videos.iter().filter(|entry| {
                     let v = &entry.video;
-                    ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql)
+                    !(hide_shorts && v.is_short) && (ql.is_empty() || v.title.to_lowercase().contains(&ql) || v.channel_name.to_lowercase().contains(&ql))
                 }).collect()
             }
         };
@@ -300,7 +301,16 @@ impl Render for HistoryPage {
                 cx.notify();
             })));
         }
-        let entries = if self.tab == HistTab::Device { store::history_list(&q, self.limit) } else { Vec::new() };
+        if self.tab != HistTab::Searches {
+            tabs = tabs.child(chip("ht-shorts", translate("Hide Shorts"), s.history_hide_shorts, cx).on_click(cx.listener(|_, _, _, cx| {
+                store::update_settings(|s| s.history_hide_shorts ^= true);
+                cx.notify();
+            })));
+        }
+        let mut entries = if self.tab == HistTab::Device { store::history_list(&q, self.limit) } else { Vec::new() };
+        if s.history_hide_shorts {
+            entries.retain(|h| !h.video.is_short);
+        }
         let mut list = div().flex().flex_col().gap_4().flex_1().min_w_0();
         let mut cur_day = String::new();
         for h in &entries {
@@ -333,15 +343,19 @@ impl Render for HistoryPage {
         } else if entries.is_empty() {
             list = list.child(empty_state("history", if q.is_empty() { "Your watch history is empty" } else { "No matches" }, "", cx));
         }
+        // the panel follows the UI text size, so the buttons never outgrow it, and
+        // narrows with the page; the buttons fill its width
+        let k = f32::from(window.rem_size()) / 16.;
         let side = div()
             .flex()
             .flex_col()
             .gap_4()
-            .w(px(320.))
+            .w(px(360. * k))
+            .max_w(width * 0.4)
             .flex_none()
             .child(div().flex().items_center().gap_2().border_b_1().border_color(p.border).pb_1().child(icon("search").size_4().text_color(p.text2)).child(Input::new(&self.filter).appearance(false).cleanable(true)))
             .child(
-                pill("h-clear", Some("trash-2"), "Clear all watch history", cx).on_click(|_, window, cx| {
+                pill("h-clear", Some("trash-2"), "Clear all watch history", cx).w_full().on_click(|_, window, cx| {
                     confirm("Clear watch history?", "All watch history on this device and resume positions will be deleted.", "Clear", window, cx, |_, cx| {
                         store::history_clear();
                         cx.default_global::<Watched>().0.clear();
@@ -350,13 +364,13 @@ impl Render for HistoryPage {
                 }),
             )
             .child(
-                pill("h-pause", Some(if s.history_enabled { "pause" } else { "play" }), if s.history_enabled { "Pause watch history" } else { "Turn on watch history" }, cx).on_click(cx.listener(|_, _, _, cx| {
+                pill("h-pause", Some(if s.history_enabled { "pause" } else { "play" }), if s.history_enabled { "Pause watch history" } else { "Turn on watch history" }, cx).w_full().on_click(cx.listener(|_, _, _, cx| {
                     store::update_settings(|s| s.history_enabled ^= true);
                     cx.notify();
                 })),
             )
             .child(
-                pill("h-search", Some("search-x"), "Clear search history", cx).on_click(cx.listener(|_, _, _, cx| {
+                pill("h-search", Some("search-x"), "Clear search history", cx).w_full().on_click(cx.listener(|_, _, _, cx| {
                     store::search_history_clear();
                     toast(cx, translate("Search history cleared"));
                     cx.notify();
