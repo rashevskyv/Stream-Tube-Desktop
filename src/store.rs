@@ -119,6 +119,11 @@ pub struct Settings {
     pub feed_source: String,
     pub feed_include_shorts: bool,
     pub feed_include_live: bool,
+    /// signed in: build the feed from every subscribed channel instead of
+    /// YouTube's own (incomplete, recommendation-flavoured) subscriptions feed
+    pub feed_complete: bool,
+    /// the feed leaves out videos that are already in Watch later
+    pub feed_hide_watch_later: bool,
     // Downloads / external
     pub download_dir: String,
     /// The user picked (or accepted) the download folder; until then the first download asks.
@@ -310,6 +315,8 @@ impl Default for Settings {
             feed_source: "full".into(),
             feed_include_shorts: false,
             feed_include_live: true,
+            feed_complete: true,
+            feed_hide_watch_later: false,
             feed_group_by_day: true,
             show_player_title: false,
             eq_preset: "flat".into(),

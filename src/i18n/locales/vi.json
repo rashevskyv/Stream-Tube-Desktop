@@ -992,5 +992,16 @@
   "Remove watched videos from Watch later": "Xóa video đã xem khỏi Xem sau",
   "A video watched past the share below leaves Watch later (here and on YouTube)": "Video đã xem quá tỷ lệ bên dưới sẽ rời Xem sau (ở đây và trên YouTube)",
   "Preload next videos in the queue": "Tải trước các video tiếp theo trong hàng đợi",
-  "Find the streams of this many next videos of the queue or playlist ahead, so they start without waiting": "Tìm trước luồng của số video tiếp theo này trong hàng đợi hoặc danh sách phát, để chúng bắt đầu không phải chờ"
+  "Find the streams of this many next videos of the queue or playlist ahead, so they start without waiting": "Tìm trước luồng của số video tiếp theo này trong hàng đợi hoặc danh sách phát, để chúng bắt đầu không phải chờ",
+  "Show live streams": "Show live streams",
+  "Show upcoming and premieres": "Show upcoming and premieres",
+  "Show members-only videos": "Show members-only videos",
+  "Show Shorts": "Show Shorts",
+  "Show watched videos": "Show watched videos",
+  "Group by day": "Group by day",
+  "All subscribed channels": "All subscribed channels",
+  "Loading {0}/{1}…": "Loading {0}/{1}…",
+  "All videos from channels": "All videos from channels",
+  "YouTube's feed": "YouTube's feed",
+  "Show videos in Watch later": "Show videos in Watch later"
 }

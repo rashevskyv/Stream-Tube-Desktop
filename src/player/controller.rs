@@ -1252,6 +1252,14 @@ impl Player {
                     Err(e) => {
                         p.loading = false;
                         p.error = Some(e.to_string());
+                        // a premiere or stream that has not started: play the next queued video
+                        if e.to_string().contains("LIVE_STREAM_OFFLINE") {
+                            if let Some(i) = p.queue_pos.filter(|i| i + 1 < p.queue.len()) {
+                                toast(cx, e.to_string());
+                                p.play_queue_index(i + 1, cx);
+                                return;
+                            }
+                        }
                     }
                 }
                 p.sync_idle(cx);

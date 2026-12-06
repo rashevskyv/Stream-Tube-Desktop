@@ -130,22 +130,34 @@ impl FeedPage {
         self.progress.0.store(0, Ordering::SeqCst);
         let profile = self.profile;
         let filter = self.filter();
-        let session = if profile.is_none() { crate::api::auth::session_identity() } else { None };
+        let session = if profile.is_none() && !store::settings_snapshot().feed_complete { crate::api::auth::session_identity() } else { None };
         let account = session.is_some();
         self.progress.1.store(if account { 0 } else { store::subscriptions().len() }, Ordering::SeqCst);
         let prog = self.progress.clone();
         // UI ticker for progress
         cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-                let go = this
+                tick += 1;
+                let (go, filter) = this
                     .update(cx, |t, cx| {
                         cx.notify();
-                        t.refreshing
+                        (t.refreshing, t.filter())
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, None));
                 if !go {
                     break;
+                }
+                // show what has been fetched so far, newest first, instead of a spinner
+                if tick % 8 == 0 && !account {
+                    let (videos, _) = blocking(move || crate::feed::cached_feed(filter.as_deref())).await;
+                    let _ = this.update(cx, |t, cx| {
+                        if t.refreshing && t.profile == profile {
+                            t.feed = FeedSnapshot { videos: videos.into(), updated_at: t.feed.updated_at };
+                            cx.notify();
+                        }
+                    });
                 }
             }
         })
@@ -196,7 +208,44 @@ impl FeedPage {
         cx.notify();
     }
 
+    /// Complete (per-channel) feed: one more page of every channel's videos.
+    fn load_older_local(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing || self.loading_older {
+            return;
+        }
+        self.loading_older = true;
+        let (profile, filter) = (self.profile, self.filter());
+        let prog = self.progress.clone();
+        prog.0.store(0, Ordering::SeqCst);
+        prog.1.store(0, Ordering::SeqCst);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                if !this.update(cx, |t, cx| { cx.notify(); t.loading_older }).unwrap_or(false) {
+                    break;
+                }
+            }
+        }).detach();
+        cx.spawn(async move |this, cx| {
+            let videos = blocking(move || crate::feed::load_older(filter, move |d, t| {
+                prog.0.store(d, Ordering::SeqCst);
+                prog.1.store(t, Ordering::SeqCst);
+            })).await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_older = false;
+                if profile == this.profile {
+                    this.feed = FeedSnapshot { videos: videos.into(), updated_at: this.feed.updated_at };
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.account_feed.is_none() || self.profile.is_some() {
+            return self.load_older_local(cx);
+        }
         let Some(feed) = self.account_feed.as_ref() else { return };
         let Some(token) = feed.continuation.clone() else { return };
         if self.profile.is_some() || self.refreshing || self.loading_older {
@@ -268,7 +317,10 @@ impl Render for FeedPage {
         self.clear_stale_account_feed();
         let p = pal(cx);
         let s = store::settings_snapshot();
-        let width = content_width(cx);
+        let k = f32::from(window.rem_size()) / 16.;
+        let show_panel = content_width(cx) > px(900. * k);
+        let panel_w = px(250. * k);
+        let width = content_width(cx) - if show_panel { panel_w } else { px(0.) };
         let min_width = if self.kind == Kind::Shorts { 200.0 } else { 300.0 };
         let (columns, card_w) = grid_columns(width, min_width, window.rem_size());
         if store::subscriptions().is_empty() && !crate::api::auth::signed_in() {
@@ -289,7 +341,23 @@ impl Render for FeedPage {
                 .into_any_element();
         }
         let profiles = store::profiles();
-        let mut bar = div().flex().items_center().gap_2().flex_wrap().child(chip("pf-all", t("All channels"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
+        let mut bar = div().flex().items_center().gap_2().flex_wrap();
+        if crate::api::auth::signed_in() {
+            // the feed built from every channel, or the one YouTube makes
+            for (id, label, complete) in [("src-all", "All videos from channels", true), ("src-yt", "YouTube's feed", false)] {
+                bar = bar.child(chip(id, t(label), s.feed_complete == complete, cx).on_click(cx.listener(move |this, _, _, cx| {
+                    if store::settings_snapshot().feed_complete != complete {
+                        store::update_settings(|s| s.feed_complete = complete);
+                        this.account_feed = None;
+                        this.load_cached();
+                        this.refresh(cx);
+                        cx.notify();
+                    }
+                })));
+            }
+            bar = bar.child(div().w(px(1.)).h_6().bg(p.border).mx_2());
+        }
+        bar = bar.child(chip("pf-all", t("All channels"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
             t.select_profile(None, cx);
         })));
         for pr in &profiles {
@@ -322,7 +390,14 @@ impl Render for FeedPage {
                     .items_center()
                     .gap_3()
                     .when_some(self.feed.updated_at.filter(|_| !self.refreshing), |d, t| d.child(div().text_xs().text_color(p.text2).child(tf!("Updated {0}", crate::api::json::relative_from_ts(t)))))
-                    .when(self.refreshing, |d| d.child(div().text_xs().text_color(p.text2).child(if total == 0 { t("Refreshing…").to_string() } else { tf!("Refreshing {0}/{1}…", done, total) })))
+                    .when(self.refreshing || self.loading_older, |d| {
+                        let frac = if total == 0 { 0. } else { (done as f32 / total as f32).min(1.) };
+                        d.child(
+                            div().flex().flex_col().gap_1().w(px(170. * k))
+                                .child(div().text_xs().text_color(p.text2).child(if total == 0 { t("Refreshing…").to_string() } else { format!("{done} / {total}") }))
+                                .child(div().w_full().h(px(4.)).rounded_full().bg(p.hover).child(div().h_full().w(relative(frac)).rounded_full().bg(p.accent))),
+                        )
+                    })
                     .child(
                         pill("hide-watched", Some(if s.hide_watched_in_feed { "eye-off" } else { "eye" }), if s.hide_watched_in_feed { "Watched hidden" } else { "Hide watched" }, cx).on_click(|_, _, cx| {
                             store::update_settings(|s| s.hide_watched_in_feed ^= true);
@@ -337,6 +412,7 @@ impl Render for FeedPage {
         let filtered = videos.iter().enumerate()
             .filter(|(_, v)| !store::is_filtered(v, &s))
             .filter(|(_, v)| !(s.hide_watched_in_feed && is_watched(&v.id, cx)))
+            .filter(|(_, v)| !(s.feed_hide_watch_later && store::in_watch_later(&v.id)))
             .filter(|(_, v)| match kind {
                 Kind::All => true,
                 Kind::Videos => !v.is_short && !v.is_live,
@@ -385,20 +461,63 @@ impl Render for FeedPage {
                 }
             }).absolute().inset_0().px_6().into_any_element()
         };
-        let can_load_older = self.profile.is_none()
-            && self.account_feed.as_ref().is_some_and(|feed| feed.continuation.is_some());
-        div().size_full().flex().flex_col()
+        let can_load_older = if self.profile.is_none() && self.account_feed.is_some() {
+            self.account_feed.as_ref().is_some_and(|feed| feed.continuation.is_some())
+        } else {
+            crate::feed::has_older()
+        };
+        let (done, total) = (self.progress.0.load(Ordering::SeqCst), self.progress.1.load(Ordering::SeqCst));
+        let main = div().h_full().min_w_0().flex_1().flex().flex_col()
             .on_scroll(|e, _, cx| crate::ui::cards::zoom_grid(e, cx))
             .child(div().flex_none().px_6().pt_4().child(header))
             .child(div().relative().min_h_0().flex_1().child(scroll_viewport("feed-scroll", &self.scroll, body, window, cx)))
             .when(can_load_older, |page| {
                 let loading = self.loading_older || self.refreshing;
+                let label = if self.loading_older && total > 0 { tf!("Loading {0}/{1}…", done, total) } else if loading { t("Refreshing…").to_string() } else { t("Load older videos").to_string() };
                 page.child(div().flex_none().flex().justify_center().p_3().child(
-                    pill("load-older-subscriptions", Some("arrow-down"), if loading { "Refreshing…" } else { "Load older videos" }, cx)
+                    pill("load-older-subscriptions", Some("arrow-down"), label, cx)
                         .when(!loading, |d| d.on_click(cx.listener(|this, _, _, cx| this.load_older(cx)))),
                 ))
-            })
-            .into_any_element()
+            });
+        let panel = show_panel.then(|| {
+            // (label, on) per option; the click handler below flips the same index
+            let opts = [
+                ("Show live streams", !s.hide_live),
+                ("Show upcoming and premieres", !s.hide_upcoming),
+                ("Show members-only videos", !s.hide_members_only),
+                ("Show Shorts", s.feed_include_shorts),
+                ("Show watched videos", !s.hide_watched_in_feed),
+                ("Group by day", s.feed_group_by_day),
+                ("Show videos in Watch later", !s.feed_hide_watch_later),
+            ];
+            let mut col = div().flex().flex_col().gap_2().child(div().pb_1().text_sm().font_weight(FontWeight::BOLD).text_color(p.text2).child(t("Filters")));
+            for (i, (label, on)) in opts.into_iter().enumerate() {
+                col = col.child(
+                    chip(SharedString::from(format!("fo-{i}")), t(label), on, cx)
+                        .w_full()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut refetch = false;
+                            store::update_settings(|s| match i {
+                                0 => s.hide_live ^= true,
+                                1 => s.hide_upcoming ^= true,
+                                2 => s.hide_members_only ^= true,
+                                3 => { s.feed_include_shorts ^= true; refetch = true }
+                                4 => s.hide_watched_in_feed ^= true,
+                                5 => s.feed_group_by_day ^= true,
+                                _ => s.feed_hide_watch_later ^= true,
+                            });
+                            if refetch {
+                                this.account_feed = None;
+                                this.load_cached();
+                                this.refresh(cx);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            div().flex_none().w(panel_w).h_full().p_4().pt_6().border_l_1().border_color(p.border).child(col)
+        });
+        div().size_full().flex().flex_row().child(main).when_some(panel, |d, panel| d.child(panel)).into_any_element()
     }
 }
 

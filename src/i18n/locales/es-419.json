@@ -992,5 +992,16 @@
   "Remove watched videos from Watch later": "Quitar de Ver más tarde los videos vistos",
   "A video watched past the share below leaves Watch later (here and on YouTube)": "Un video visto más allá de la proporción de abajo sale de Ver más tarde (aquí y en YouTube)",
   "Preload next videos in the queue": "Precargar los siguientes videos de la cola",
-  "Find the streams of this many next videos of the queue or playlist ahead, so they start without waiting": "Buscar con anticipación las transmisiones de esta cantidad de videos siguientes de la cola o la lista, para que empiecen sin esperar"
+  "Find the streams of this many next videos of the queue or playlist ahead, so they start without waiting": "Buscar con anticipación las transmisiones de esta cantidad de videos siguientes de la cola o la lista, para que empiecen sin esperar",
+  "Show live streams": "Show live streams",
+  "Show upcoming and premieres": "Show upcoming and premieres",
+  "Show members-only videos": "Show members-only videos",
+  "Show Shorts": "Show Shorts",
+  "Show watched videos": "Show watched videos",
+  "Group by day": "Group by day",
+  "All subscribed channels": "All subscribed channels",
+  "Loading {0}/{1}…": "Loading {0}/{1}…",
+  "All videos from channels": "All videos from channels",
+  "YouTube's feed": "YouTube's feed",
+  "Show videos in Watch later": "Show videos in Watch later"
 }
