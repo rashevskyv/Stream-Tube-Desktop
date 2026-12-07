@@ -253,7 +253,8 @@ fun StreamTubeRoot(container: AppContainer, hooks: ActivityHooks, links: Flow<St
             val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             val barHeight = if (showBottomBar) 56.dp + navInset else navInset
             val p = if (hasPlayer) sheet.progress.value else 0f
-            val miniSpace = if (hasPlayer && !sheet.fullscreen) 64.dp else 0.dp
+            // The floating mini player sits over the page, as on YouTube; the docked bar takes its own row.
+            val miniSpace = if (hasPlayer && !sheet.fullscreen && settings.miniPlayerStyle != "youtube") 64.dp else 0.dp
 
             val tabs = buildList {
                 add(Tab(HomeRoute, "Home", AppIcons.HomeOutlined, AppIcons.Home))
