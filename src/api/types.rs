@@ -115,6 +115,8 @@ pub struct DescriptionLink {
 
 #[derive(Clone, Debug, Default)]
 pub struct WatchPlaylist {
+    /// YouTube's playlist id; kept with the API payload for links and history.
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub items: Vec<VideoItem>,
@@ -170,6 +172,8 @@ pub struct ChannelTab {
     /// URL ("featured", "videos", "shorts", "streams", "playlists", …)
     pub kind: String,
     pub params: Option<String>,
+    /// whether YouTube marks this tab as selected; kept for channel-page UI.
+    #[allow(dead_code)]
     pub selected: bool,
 }
 
@@ -201,6 +205,8 @@ pub struct PlaylistPage {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamFormat {
+    /// YouTube's format id; kept for diagnostics and format-specific features.
+    #[allow(dead_code)]
     pub itag: u32,
     pub url: String,
     pub mime: String,
@@ -281,11 +287,15 @@ pub struct EndScreenElement {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
+    /// YouTube's video id; kept with the API payload for links and history.
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub author: String,
     pub channel_id: String,
     pub length_secs: u64,
+    /// view count from the API; kept for video details that show it.
+    #[allow(dead_code)]
     pub view_count: Option<u64>,
     pub description: String,
     pub is_live: bool,

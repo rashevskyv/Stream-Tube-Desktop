@@ -5,7 +5,7 @@ use crate::api::services::{self, Votes};
 use crate::api::types::*;
 use crate::player::controller::{Player, PlayerEvent, player};
 use crate::store;
-use crate::ui::app::{Route, UiState, navigate, open_menu};
+use crate::ui::app::{Route, UiState, navigate, open_in_new_tab, open_menu};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -118,6 +118,11 @@ impl WatchPage {
                 PlayerEvent::Ended => this.on_ended(cx),
                 PlayerEvent::QueueChanged => cx.notify(),
                 PlayerEvent::AutoComment(id) => this.auto_comment(id, cx),
+                PlayerEvent::Feedback => {
+                    if crate::ui::music::on(cx) && !crate::ui::music::state(cx).video {
+                        cx.notify();
+                    }
+                }
                 // Re-rendering the page lays out every comment, queue row and related
                 // video again, so only do it when the glow is actually shown (#307, #332)
                 PlayerEvent::Ambient => {
@@ -213,7 +218,7 @@ impl WatchPage {
     fn make_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = if crate::incognito::active() {
             "Turn off Incognito to chat"
-        } else if crate::api::auth::signed_in() {
+        } else if crate::api::auth::signed_in() || crate::api::web::connected() {
             "Chat…"
         } else {
             "Sign in to chat"
@@ -312,7 +317,7 @@ impl WatchPage {
         if text.is_empty() {
             return;
         }
-        if !crate::api::auth::signed_in() {
+        if !crate::api::auth::signed_in() && !crate::api::web::connected() {
             toast(cx, translate("Sign in to chat"));
             return;
         }
@@ -449,7 +454,7 @@ impl WatchPage {
         if let (Some(e), false) = (&chat.error, chat.messages.is_empty()) {
             list = list.child(div().py_2().text_xs().text_color(p.text3).child(translate(e).to_string()));
         }
-        let signed_in = crate::api::auth::signed_in();
+        let signed_in = crate::api::auth::signed_in() || crate::api::web::connected();
         let chat_placeholder = if crate::incognito::active() {
             "Turn off Incognito to chat"
         } else if signed_in {
@@ -781,6 +786,7 @@ impl WatchPage {
         let ratio = like_n.zip(dislike_n).filter(|(l, d)| l + d > 0).map(|(l, d)| l as f32 / (l + d) as f32);
         let video_item = player(cx).read(cx).video.clone().unwrap_or_else(|| VideoItem { id: w.id.clone(), title: w.title.clone(), ..Default::default() });
         let cid = w.channel.id.clone();
+        let ch_route = Route::Channel(cid.clone());
         let title = if s.dearrow_titles {
             services::branding_cached(&w.id).flatten().and_then(|b| b.title).unwrap_or(w.title.clone())
         } else {
@@ -791,8 +797,7 @@ impl WatchPage {
         let v_more = video_item.clone();
         let share_id = w.id.clone();
         let channel = w.channel.clone();
-        let ch_name_copy = w.channel.name.clone();
-        let ch_id_copy = w.channel.id.clone();
+        let ch_menu = w.channel.clone();
         div()
             .flex()
             .flex_col()
@@ -818,6 +823,7 @@ impl WatchPage {
                                     .items_center()
                                     .gap_3()
                                     .cursor_pointer()
+                                    .on_aux_click(middle_click_tab(ch_route.clone()))
                                     .on_click(move |_, window, cx| {
                                         if has_text_selection(window, cx) {
                                             return;
@@ -826,16 +832,8 @@ impl WatchPage {
                                     })
                                     .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
-                                        let name = ch_name_copy.clone();
-                                        let id = ch_id_copy.clone();
-                                        let items = vec![
-                                            crate::ui::app::MenuItem::new("copy", translate("Copy channel name"), move |_, cx| {
-                                                copy_text_to_clipboard(name.clone(), cx);
-                                            }),
-                                            crate::ui::app::MenuItem::new("link", translate("Copy channel link"), move |_, cx| {
-                                                copy_to_clipboard(format!("https://www.youtube.com/channel/{id}"), cx);
-                                            }),
-                                        ];
+                                        let subscribed = !crate::incognito::active() && store::is_subscribed(&ch_menu.id);
+                                        let items = channel_menu_items(&ch_menu, subscribed);
                                         open_menu(ev.position, items, window, cx);
                                     })
                                     .child(avatar(w.channel.avatar.as_deref(), px(40.), &w.channel.name, cx))
@@ -1842,14 +1840,14 @@ impl WatchPage {
         let p = pal(cx);
         let ui = *cx.global::<UiState>();
         let m = music::state(cx);
-        let (id, title, channel, queue, pos) = {
+        let (id, title, channel, queue, pos, feedback, feedback_serial) = {
             let r = self.player.read(cx);
             let (id, title, channel) = r
                 .video
                 .as_ref()
                 .map(|v| (v.id.clone(), v.title.clone(), v.channel_name.clone()))
                 .unwrap_or_else(|| (self.id.clone(), String::new(), String::new()));
-            (id, title, channel, r.queue.clone(), r.queue_pos)
+            (id, title, channel, r.queue.clone(), r.queue_pos, r.keyboard_feedback(), r.feedback_serial())
         };
         let width = ui.content_width.max(px(320.));
         // the page area: the window minus the top bar, tab bar (when shown) and music bar
@@ -1887,15 +1885,20 @@ impl WatchPage {
             div().w(w).h(w * (9. / 16.)).rounded_xl().overflow_hidden().bg(black()).child(crate::ui::slot::player_slot(cx)).into_any_element()
         } else {
             let size = art_w.min(art_h).min(px(720.));
+            let pl = self.player.clone();
             div()
                 .id("music-cover")
+                .relative()
                 .size(size)
                 .rounded_xl()
                 .overflow_hidden()
                 .bg(p.surface)
                 .shadow_2xl()
+                .cursor_pointer()
                 .on_scroll(|ev, _, cx| music::scroll_volume(ev, cx))
+                .on_click(move |_, _, cx| pl.update(cx, |p, cx| p.toggle_pause_with_feedback(cx)))
                 .child(music::cover(&id, px(12.)))
+                .children(crate::player::view::feedback_layers(feedback, feedback_serial, None, false))
                 .into_any_element()
         };
         let left = div()
@@ -2495,6 +2498,44 @@ mod tests {
     }
 }
 
+fn channel_menu_items(channel: &ChannelItem, subscribed: bool) -> Vec<crate::ui::app::MenuItem> {
+    let mut items = Vec::with_capacity(5);
+    if !channel.id.is_empty() {
+        let open_id = channel.id.clone();
+        items.push(crate::ui::app::MenuItem::new("app-window", translate("Open in new tab"), move |window, cx| {
+            open_in_new_tab(Route::Channel(open_id.clone()), false, window, cx);
+        }));
+    }
+    let name = channel.name.clone();
+    items.push(crate::ui::app::MenuItem::new("copy", translate("Copy channel name"), move |_, cx| {
+        copy_text_to_clipboard(name.clone(), cx);
+    }));
+    if !channel.id.is_empty() {
+        let copy_id = channel.id.clone();
+        items.push(crate::ui::app::MenuItem::new("link", translate("Copy channel link"), move |_, cx| {
+            copy_to_clipboard(format!("https://www.youtube.com/channel/{copy_id}"), cx);
+        }));
+        let yt_id = channel.id.clone();
+        items.push(crate::ui::app::MenuItem::new("globe", translate("Open on YouTube"), move |_, _| {
+            let _ = open::that(format!("https://www.youtube.com/channel/{yt_id}"));
+        }));
+        let sub_ch = channel.clone();
+        let (sub_icon, sub_label) = if subscribed {
+            ("user-minus", translate("Unsubscribe"))
+        } else {
+            ("user-plus", translate("Subscribe"))
+        };
+        items.push(crate::ui::app::MenuItem::new(sub_icon, sub_label, move |_, cx| {
+            if crate::incognito::active() {
+                toast(cx, translate("Turn off Incognito to subscribe to channels"));
+                return;
+            }
+            set_subscribed(&sub_ch, !subscribed, cx);
+        }));
+    }
+    items
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum QueueScrollAction {
     None,
@@ -2582,6 +2623,40 @@ mod queue_merge_tests {
         assert_eq!(queue_scroll_action(Some(50), Some(50), true, false), QueueScrollAction::None);
         // Changing position (e.g. shuffle) scrolls to the new position.
         assert_eq!(queue_scroll_action(Some(12), Some(50), true, false), QueueScrollAction::ScrollTo(11));
+    }
+
+    #[::core::prelude::v1::test]
+    fn channel_context_menu_puts_open_in_new_tab_first() {
+        let ch = ChannelItem { id: "UC123".into(), name: "Example".into(), ..Default::default() };
+        let open_label = translate("Open in new tab");
+        let labels = |subscribed| {
+            channel_menu_items(&ch, subscribed)
+                .into_iter()
+                .map(|i| i.label.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(false), vec![
+            &*open_label,
+            &*translate("Copy channel name"),
+            &*translate("Copy channel link"),
+            &*translate("Open on YouTube"),
+            &*translate("Subscribe"),
+        ]);
+        assert_eq!(labels(true), vec![
+            &*open_label,
+            &*translate("Copy channel name"),
+            &*translate("Copy channel link"),
+            &*translate("Open on YouTube"),
+            &*translate("Unsubscribe"),
+        ]);
+        let nameless = ChannelItem { name: "Example".into(), ..Default::default() };
+        assert_eq!(
+            channel_menu_items(&nameless, false)
+                .into_iter()
+                .map(|i| i.label.to_string())
+                .collect::<Vec<_>>(),
+            vec![&*translate("Copy channel name")],
+        );
     }
 }
 
