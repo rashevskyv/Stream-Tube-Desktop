@@ -47,7 +47,8 @@ impl Player {
     /// share leaves Watch later, once per video, when that setting is on.
     pub(super) fn watch_later_tick(&mut self, cx: &mut Context<Self>) {
         let s = store::settings_snapshot();
-        if !s.watch_later_remove_watched || self.duration <= 0.0 || self.time / self.duration < s.watched_percent / 100.0 {
+        let on = s.watch_later_remove_watched || (s.queue_remove_watched && self.queue_is_watch_later);
+        if !on || self.duration <= 0.0 || self.time / self.duration < s.watched_percent / 100.0 {
             return;
         }
         let Some(v) = self.video.clone() else { return };
@@ -55,7 +56,8 @@ impl Player {
             return;
         }
         self.wl_removed = Some(v.id.clone());
-        if store::in_watch_later(&v.id) {
+        // the account's Watch later isn't kept locally, so signed in it is asked every time
+        if store::in_watch_later(&v.id) || crate::api::auth::signed_in() {
             crate::ui::cards::remove_from_watch_later_now(&v, cx);
         }
     }
@@ -79,7 +81,7 @@ impl Player {
     }
 
     /// Drops watched videos from the queue (when the setting is on), except `keep`; returns where `keep` ended up.
-    pub(super) fn sweep_watched(&mut self, keep: usize) -> usize {
+    pub(super) fn sweep_watched(&mut self, keep: usize, cx: &mut Context<Self>) -> usize {
         let s = store::settings_snapshot();
         if !s.queue_remove_watched {
             return keep;
@@ -90,17 +92,26 @@ impl Player {
         let live = if self.duration > 0.0 { self.time / self.duration } else { 0.0 };
         let keep_id = self.queue.get(keep).map(|v| v.id.clone());
         let before = self.queue.len();
-        self.queue.retain(|v| {
-            if Some(&v.id) == keep_id.as_ref() {
-                return true;
-            }
+        let mut dropped = Vec::new();
+        let all = std::mem::take(&mut self.queue);
+        for v in all {
             let seen = if Some(&v.id) == current.as_ref() {
                 live.max(history.get(&v.id).filter(|h| h.1 > 0.0).map_or(0.0, |h| h.0 / h.1))
             } else {
                 history.get(&v.id).filter(|h| h.1 > 0.0).map_or(0.0, |h| h.0 / h.1)
             };
-            seen < limit
-        });
+            if Some(&v.id) == keep_id.as_ref() || seen < limit {
+                self.queue.push(v);
+            } else {
+                dropped.push(v);
+            }
+        }
+        // in the Watch later queue, a watched video leaves Watch later as well
+        if self.queue_is_watch_later {
+            for v in &dropped {
+                crate::ui::cards::remove_from_watch_later_now(v, cx);
+            }
+        }
         let new_keep = keep_id.and_then(|id| self.queue.iter().position(|v| v.id == id)).unwrap_or(keep.min(self.queue.len().saturating_sub(1)));
         if self.queue.len() != before {
             self.queue_pos = Some(new_keep);

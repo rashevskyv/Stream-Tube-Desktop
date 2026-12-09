@@ -74,7 +74,8 @@ pub struct WatchPage {
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
     /// new page, so its scroll position isn't kept)
-    queue_scroll: ScrollHandle,
+    queue_scroll: ListState,
+    queue_row_metrics: Option<(Pixels, Pixels)>,
     queue_scrolled_to: Option<usize>,
     queue_scroll_pending: bool,
     chat: Option<LiveChat>,
@@ -155,10 +156,10 @@ impl WatchPage {
             pl.update(cx, |p, _| p.seek_to(t));
         }
         let (queue_scroll, queue_scrolled_to) = {
-            let scroll = ScrollHandle::new();
-            let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|y| (y, p.queue_pos)));
-            if let Some((y, pos)) = restored {
-                scroll.set_offset(point(px(0.), y));
+            let scroll = ListState::new(pl.read(cx).queue.len(), ListAlignment::Top, px(160.));
+            let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|offset| (offset, p.queue_pos)));
+            if let Some((offset, pos)) = restored {
+                scroll.scroll_to(offset);
                 (scroll, pos)
             } else {
                 (scroll, None)
@@ -188,6 +189,7 @@ impl WatchPage {
             side_scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
+            queue_row_metrics: None,
             queue_scrolled_to,
             queue_scroll_pending: false,
             chat: None,
@@ -1590,11 +1592,11 @@ impl WatchPage {
     fn render_queue_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let pl = player(cx);
-        let (queue, pos) = {
+        let (queue_len, pos) = {
             let r = pl.read(cx);
-            (r.queue.clone(), r.queue_pos)
+            (r.queue.len(), r.queue_pos)
         };
-        if queue.len() < 2 {
+        if queue_len < 2 {
             return None;
         }
         let title = self
@@ -1603,7 +1605,23 @@ impl WatchPage {
             .and_then(|w| w.playlist.as_ref().map(|p| p.title.clone()))
             .or(self.local_playlist.as_ref().map(|l| l.1.clone()))
             .unwrap_or_else(|| translate("Queue").into());
-        let mut list = div().id("queue-list").flex().flex_col().max_h(px(store::settings_snapshot().queue_height as f32)).overflow_y_scroll().track_scroll(&self.queue_scroll).on_scroll(|e, _, cx| {
+        let row_height = px(94.) + window.rem_size() * 0.5;
+        let height = px(store::settings_snapshot().queue_height as f32).min(row_height * queue_len as f32);
+        let old_count = self.queue_scroll.item_count();
+        if old_count != queue_len {
+            let shared = old_count.min(queue_len);
+            self.queue_scroll.splice(shared..old_count, queue_len - shared);
+        }
+        let metrics = (content_width(cx), window.rem_size());
+        if old_count != queue_len || self.queue_row_metrics != Some(metrics) {
+            let scroll = self.queue_scroll.clone();
+            self.queue_row_metrics = Some(metrics);
+            cx.on_next_frame(window, move |_, _, cx| {
+                scroll.with_uniform_item_height(row_height);
+                cx.notify();
+            });
+        }
+        let queue_box = div().id("queue-list").relative().w_full().h(height).overflow_hidden().on_scroll(|e, _, cx| {
             if e.modifiers.control {
                 let dy: f32 = e.delta.pixel_delta(px(20.)).y.into();
                 store::update_settings(|s| s.queue_height = (s.queue_height + if dy > 0.0 { 40.0 } else { -40.0 }).clamp(160.0, 1400.0));
@@ -1611,15 +1629,15 @@ impl WatchPage {
                 cx.stop_propagation();
             }
         });
-        // Wait for the first layout pass before calling scroll_to_top_of_item;
+        // Wait for the first layout pass before scrolling to the playing row;
         // GPUI only records overflow and bounds during prepaint, so an earlier
         // call is consumed without scrolling.
-        let laid_out = self.queue_scroll.bounds().size.height > px(0.);
+        let laid_out = self.queue_scroll.viewport_bounds().size.height > px(0.);
         match queue_scroll_action(pos, self.queue_scrolled_to, laid_out, self.queue_scroll_pending) {
             QueueScrollAction::ScrollTo(target) => {
                 self.queue_scrolled_to = pos;
                 // a row above the current one stays visible
-                self.queue_scroll.scroll_to_top_of_item(target);
+                self.queue_scroll.scroll_to(ListOffset { item_ix: target, offset_in_item: px(0.) });
             }
             QueueScrollAction::DeferUntilLaidOut => {
                 self.queue_scroll_pending = true;
@@ -1630,10 +1648,15 @@ impl WatchPage {
             }
             QueueScrollAction::None => {}
         }
-        let queue_len = queue.len();
-        for (i, v) in queue.iter().enumerate() {
+        let rows_player = pl.clone();
+        let watch = cx.entity().downgrade();
+        let rows = list(self.queue_scroll.clone(), move |i, _, cx| {
+            let pl = &rows_player;
+            let Some(v) = pl.read(cx).queue.get(i).cloned() else {
+                return div().into_any_element();
+            };
             let plc = pl.clone();
-            let page = cx.entity().downgrade();
+            let page = watch.clone();
             let mut extra = Vec::new();
             if i > 0 {
                 let plm = pl.clone();
@@ -1656,8 +1679,7 @@ impl WatchPage {
             }
             let (plx, plm) = (pl.clone(), pl.clone());
             let drag_title = v.title.clone();
-            list = list.child(
-                div()
+            div()
                     .id(SharedString::from(format!("qrow-{i}")))
                     .flex()
                     .items_center()
@@ -1678,13 +1700,13 @@ impl WatchPage {
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))
                     // flex_1 + min_w_0: the row shares the width, so the cross after it stays on screen
                     .child(div().flex_1().min_w_0().child(compact_row_with(
-                        v,
+                        &v,
                         pos == Some(i),
                         Some(Arc::new(move |_, cx: &mut App| {
-                            let y = page.upgrade().map(|e| e.read(cx).queue_scroll.offset().y);
+                            let offset = page.upgrade().map(|e| e.read(cx).queue_scroll.logical_scroll_top());
                             plc.update(cx, |p, cx| {
-                                if let Some(y) = y {
-                                    p.save_queue_scroll(y);
+                                if let Some(offset) = offset {
+                                    p.save_queue_scroll(offset);
                                 }
                                 p.play_queue_index(i, cx);
                             });
@@ -1701,9 +1723,9 @@ impl WatchPage {
                                 }),
                             ),
                         )
-                    }),
-            );
-        }
+                    })
+                    .into_any_element()
+        }).absolute().inset_0();
         let plc2 = pl.clone();
         let plc3 = pl.clone();
         let plsort = pl.clone();
@@ -1744,7 +1766,7 @@ impl WatchPage {
                                 .flex_1()
                                 .min_w_0()
                                 .child(selectable_text("queue-title", title).text_base().font_weight(FontWeight::BOLD).text_color(p.text).truncate())
-                                .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue.len()))),
+                                .child(div().text_xs().text_color(p.text2).child(format!("{} / {}", pos.map(|p| p + 1).unwrap_or(0), queue_len))),
                         )
                         .child(
                             div()
@@ -1795,7 +1817,7 @@ impl WatchPage {
                                 })),
                         ),
                 )
-                .child(nested_scroll("queue-wrap", list))
+                .child(nested_scroll("queue-wrap", queue_box.child(rows)))
                 .child(
                     div()
                         .id("queue-resize")

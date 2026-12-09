@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::player::controller::player;
 use crate::store;
-use crate::ui::app::{Route, confirm, navigate, prompt_text};
+use crate::ui::app::{Route, confirm, navigate, prompt_text, prompt_text_with};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -24,7 +24,8 @@ pub struct PlaylistPage {
     loading_more: bool,
     load_serial: u64,
     load_failed: bool,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    row_metrics: Option<(Pixels, Pixels, u32)>,
     protected: bool,
     info: Option<PlaylistItem>,
     /// loaded through the signed-in account (continuations go there too)
@@ -32,6 +33,8 @@ pub struct PlaylistPage {
     filter: Option<Entity<gpui_kit::component::input::InputState>>,
     /// 0 playlist order, 1 title, 2 longest, 3 shortest, 4 channel
     sort: u8,
+    /// Watch later was already swept of watched videos on this page
+    swept: bool,
 }
 
 impl PlaylistPage {
@@ -64,6 +67,7 @@ impl PlaylistPage {
                         this.continuation = p.continuation;
                         this.info = Some(p.info);
                         this.start_loading_remaining(cx);
+                        this.auto_sweep(cx);
                     }
                     Err(e) => this.videos = Load::Error(e.to_string()),
                 }
@@ -79,6 +83,7 @@ impl PlaylistPage {
         let mut s = Self::base(Source::Local(id));
         s.make_filter(window, cx);
         s.reload_local();
+        s.auto_sweep(cx);
         s
     }
 
@@ -89,25 +94,21 @@ impl PlaylistPage {
     }
 
     /// Videos after the search filter and sort, with their index in the playlist.
-    fn visible(&self, cx: &App) -> Vec<(usize, VideoItem)> {
+    fn visible(&self, cx: &App) -> Vec<usize> {
         let q = self.filter.as_ref().map(|f| f.read(cx).value().trim().to_lowercase()).unwrap_or_default();
-        let mut v: Vec<(usize, VideoItem)> = self
-            .videos
-            .ready()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
+        let videos = self.videos.ready().map(Vec::as_slice).unwrap_or_default();
+        let mut indices: Vec<_> = videos.iter()
             .enumerate()
-            .filter(|(_, v)| q.is_empty() || v.title.to_lowercase().contains(&q) || v.channel_name.to_lowercase().contains(&q))
+            .filter_map(|(i, v)| (q.is_empty() || v.title.to_lowercase().contains(&q) || v.channel_name.to_lowercase().contains(&q)).then_some(i))
             .collect();
         match self.sort {
-            1 => v.sort_by(|a, b| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())),
-            2 => v.sort_by(|a, b| b.1.duration_secs.unwrap_or(0).cmp(&a.1.duration_secs.unwrap_or(0))),
-            3 => v.sort_by(|a, b| a.1.duration_secs.unwrap_or(u64::MAX).cmp(&b.1.duration_secs.unwrap_or(u64::MAX))),
-            4 => v.sort_by(|a, b| a.1.channel_name.to_lowercase().cmp(&b.1.channel_name.to_lowercase())),
+            1 => indices.sort_by_cached_key(|&i| videos[i].title.to_lowercase()),
+            2 => indices.sort_by_key(|&i| std::cmp::Reverse(videos[i].duration_secs.unwrap_or(0))),
+            3 => indices.sort_by_key(|&i| videos[i].duration_secs.unwrap_or(u64::MAX)),
+            4 => indices.sort_by_cached_key(|&i| videos[i].channel_name.to_lowercase()),
             _ => {}
         }
-        v
+        indices
     }
 
     fn base(source: Source) -> Self {
@@ -122,12 +123,14 @@ impl PlaylistPage {
             loading_more: false,
             load_serial: 0,
             load_failed: false,
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            row_metrics: None,
             protected: false,
             info: None,
             authed: false,
             filter: None,
             sort: 0,
+            swept: false,
         }
     }
 
@@ -200,9 +203,41 @@ impl PlaylistPage {
                     this.continuation = None;
                     cx.notify();
                 }
+                this.auto_sweep(cx);
             });
         })
         .detach();
+    }
+
+    /// Videos in the list watched past the "Counts as watched from" share.
+    fn watched_ids(&self, ratio: f64) -> Vec<String> {
+        let prog = store::progress_map();
+        self.videos
+            .ready()
+            .map(|v| v.iter().filter(|v| prog.get(&v.id).is_some_and(|(p, d)| *d > 0.0 && p / d >= ratio)).map(|v| v.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Watch later with "Remove watched videos from Watch later" on: once the whole
+    /// list is loaded, takes out what is already watched (once per page).
+    fn auto_sweep(&mut self, cx: &mut Context<Self>) {
+        if self.swept
+            || self.loading_more
+            || self.continuation.is_some()
+            || self.videos.ready().is_none()
+            || !self.is_watch_later()
+            || !{
+                let s = store::settings_snapshot();
+                s.watch_later_remove_watched || s.queue_remove_watched
+            }
+        {
+            return;
+        }
+        self.swept = true;
+        let ids = self.watched_ids(store::settings_snapshot().watched_percent / 100.0);
+        if !ids.is_empty() {
+            self.do_remove_watched(ids, cx);
+        }
     }
 
     fn is_watch_later(&self) -> bool {
@@ -212,9 +247,18 @@ impl PlaylistPage {
         }
     }
 
-    /// Like YouTube's "Remove watched videos": drops every video in the list that is in
-    /// the watch history (the same "watched" as the feeds' Hide watched).
+    /// Like YouTube's "Remove watched videos": asks from what share a video counts as
+    /// watched (the setting's value when left empty), then drops those videos.
     fn remove_watched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        let default = store::settings_snapshot().watched_percent;
+        prompt_text_with("Remove videos watched past this share, %", "80", &format!("{default:.0}"), "Remove", window, cx, move |text, _, cx| {
+            let percent = text.trim().trim_end_matches('%').parse::<f64>().ok().filter(|p| (1.0..=100.0).contains(p)).unwrap_or(default);
+            let _ = page.update(cx, |this, cx| this.remove_watched_at(percent / 100.0, cx));
+        });
+    }
+
+    fn remove_watched_at(&mut self, ratio: f64, cx: &mut Context<Self>) {
         let authed = self.authed;
         let first = self.continuation.take();
         self.load_serial += 1;
@@ -222,7 +266,7 @@ impl PlaylistPage {
         self.loading_more = first.is_some();
         self.load_failed = false;
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             // the whole list, not only the pages loaded so far
             let mut more = Vec::new();
             let mut pager = innertube::PlaylistPager::new(first, innertube::MAX_PLAYLIST_PAGES);
@@ -235,7 +279,7 @@ impl PlaylistPage {
                     Err(_) => break,
                 }
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if this.load_serial != serial {
                     return;
                 }
@@ -243,26 +287,13 @@ impl PlaylistPage {
                 if let Some(v) = this.videos.ready_mut() {
                     innertube::append_unique_videos(v, more);
                 }
-                cx.notify();
-                // the same threshold as the queue's auto-removal ("Counts as watched from")
-                let ratio = store::settings_snapshot().watched_percent / 100.0;
-                let prog = store::progress_map();
-                let watched: Vec<String> = this
-                    .videos
-                    .ready()
-                    .map(|v| v.iter().filter(|v| prog.get(&v.id).is_some_and(|(p, d)| *d > 0.0 && p / d >= ratio)).map(|v| v.id.clone()).collect())
-                    .unwrap_or_default();
+                let watched = this.watched_ids(ratio);
                 if watched.is_empty() {
                     toast(cx, format!("No watched videos in {}", this.title));
-                    return;
+                } else {
+                    this.do_remove_watched(watched, cx);
                 }
-                let n = watched.len();
-                let body = format!("{n} watched {} will be removed from {}.", if n == 1 { "video" } else { "videos" }, this.title);
-                let page = cx.entity().downgrade();
-                confirm("Remove watched videos?", &body, "Remove", window, cx, move |_, cx| {
-                    let ids = watched.clone();
-                    let _ = page.update(cx, |this, cx| this.do_remove_watched(ids, cx));
-                });
+                cx.notify();
             });
         })
         .detach();
@@ -295,7 +326,7 @@ impl PlaylistPage {
                                 this.count_text = None;
                                 toast(cx, done);
                             }
-                            Err(_) => toast(cx, t("Couldn't remove the watched videos on your YouTube account")),
+                            Err(e) => toast(cx, format!("{}: {e}", t("Couldn't remove the watched videos on your YouTube account"))),
                         }
                         cx.notify();
                     });
@@ -392,7 +423,7 @@ impl Render for PlaylistPage {
                 cx.defer_in_entity(|this, cx| this.start_loading_remaining(cx));
             }
         }
-        let videos = self.videos.ready().cloned().unwrap_or_default();
+        let videos = self.videos.ready().map(Vec::as_slice).unwrap_or_default();
         let thumb = videos.first().map(|v| v.thumbnail.clone());
         let radius = rems(0.75 * thumbnail_corner_scale());
         let local_id = if let Source::Local(id) = self.source { Some(id) } else { None };
@@ -404,7 +435,7 @@ impl Render for PlaylistPage {
             .flex_col()
             .flex_none()
             .gap_4()
-            .w(px(360.))
+            .w(px(360. * f32::from(window.rem_size()) / 16.))
             .p_6()
             .rounded_2xl()
             .bg(linear_gradient(180., linear_color_stop(p.hover, 0.), linear_color_stop(p.bg, 1.)))
@@ -499,6 +530,7 @@ impl Render for PlaylistPage {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         pill("pl-play", Some("play"), "Play all", cx)
@@ -541,21 +573,50 @@ impl Render for PlaylistPage {
                         cx.notify();
                     })));
                 }
-                let mut col = div().flex().flex_col().gap_1().flex_1().min_w_0().child(bar);
+                let mut col = div().flex().flex_col().gap_1().flex_1().size_full().min_w_0().child(bar.flex_none());
                 if shown.is_empty() {
                     col = col.child(div().py_8().text_sm().text_color(p.text2).child(t("No videos match")));
                 }
-                let vs = &shown;
-                let thumb_w = store::settings_snapshot().playlist_thumbnail_width as f32;
+                let thumbnail_width = store::settings_snapshot().playlist_thumbnail_width;
+                let thumb_w = thumbnail_width as f32;
                 // a list of the user's own: local, or an account playlist the account can edit
                 // (its Favorites can be public, so it may not have been loaded through the account)
                 let account_favorites = matches!(&self.source, Source::Remote(id) if crate::ui::app::account_favorites_id(cx).as_ref() == Some(id));
                 let editable = local_id.is_some() || self.authed || account_favorites;
                 // saving to the list being shown makes no sense, so removing takes its place
                 let in_watch_later = self.is_watch_later();
-                for (i, v) in vs.iter().map(|(i, v)| (*i, v)) {
+                let loading = self.loading_more;
+                let count = shown.len() + usize::from(loading);
+                let old = self.scroll.item_count();
+                let shared = old.min(count);
+                if old != count {
+                    self.scroll.splice(shared..old, count - shared);
+                }
+                let metrics = (content_width(cx), window.rem_size(), thumbnail_width);
+                let metrics_changed = self.row_metrics != Some(metrics);
+                if metrics_changed {
+                    self.scroll.remeasure();
+                }
+                if metrics_changed || old != count {
+                    let estimated_height = px((thumb_w * 9. / 16.).round()) + window.rem_size() * 0.75;
+                    let scroll = self.scroll.clone();
+                    let page = cx.entity_id();
+                    window.on_next_frame(move |_, cx| {
+                        scroll.with_uniform_item_height(estimated_height);
+                        cx.notify(page);
+                    });
+                    self.row_metrics = Some(metrics);
+                }
+                let entity = cx.entity().downgrade();
+                let rows = list(self.scroll.clone(), move |index, _, cx| {
+                    let Some(&i) = shown.get(index) else {
+                        return spinner(cx).into_any_element();
+                    };
+                    let Some(v) = entity.upgrade().and_then(|page| page.read(cx).videos.ready()?.get(i)).cloned() else {
+                        return div().into_any_element();
+                    };
                     let extra = if editable {
-                        let (page, rid) = (cx.entity().downgrade(), v.id.clone());
+                        let (page, rid) = (entity.clone(), v.id.clone());
                         let label = if in_watch_later { "Remove from Watch later" } else { "Remove from playlist" };
                         MenuExtra {
                             items: vec![crate::ui::app::MenuItem::new("list-x", t(label), move |_, cx| {
@@ -568,14 +629,15 @@ impl Render for PlaylistPage {
                     };
                     let (vid, drag_title) = (v.id.clone(), v.title.clone());
                     let rm_id = v.id.clone();
-                    let row = div()
+                    div()
                         .id(SharedString::from(format!("plrow-{i}")))
                         .flex()
                         .items_center()
                         .gap_2()
+                        .pb_1()
                         .when_some(local_id, |d, lid| {
                             let target = v.id.clone();
-                            let page = cx.entity().downgrade();
+                            let page = entity.clone();
                             d.drag_over::<PlDrag>(move |s, _, _, _| s.border_t_2().border_color(p.accent)).on_drop(move |dr: &PlDrag, _, cx| {
                                 store::playlist_move_to(lid, &dr.0, &target);
                                 let _ = page.update(cx, |this, cx| {
@@ -585,6 +647,7 @@ impl Render for PlaylistPage {
                             })
                         })
                         .when(editable, |d| {
+                            let page = entity.clone();
                             d.child(
                                 div()
                                     .flex()
@@ -601,16 +664,18 @@ impl Render for PlaylistPage {
                                                 .on_drag(PlDrag(vid.clone()), move |_, _, _, cx| cx.new(|_| PlDragView(drag_title.clone()))),
                                         )
                                     })
-                                    .child(icon_button(SharedString::from(format!("plx-{i}")), "x", cx).size_7().on_click(cx.listener(move |this, _, _, cx| this.remove_video(rm_id.clone(), cx)))),
+                                    .child(icon_button(SharedString::from(format!("plx-{i}")), "x", cx).size_7().on_click(move |_, _, cx| {
+                                        let _ = page.update(cx, |this, cx| this.remove_video(rm_id.clone(), cx));
+                                    })),
                             )
                         })
-                        .child(div().w_6().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
+                        .child(div().w_8().flex_none().text_sm().text_color(p.text2).text_center().child((i + 1).to_string()))
                         .child(div().flex_1().min_w_0().child(crate::ui::cards::compact_row_wide(
-                            v,
+                            &v,
                             thumb_w,
                             false,
                             Some({
-                                let entity = cx.entity().downgrade();
+                                let entity = entity.clone();
                                 Arc::new(move |window: &mut Window, cx: &mut App| {
                                     if let Some(e) = entity.upgrade() {
                                         e.update(cx, |page, cx| page.play(false, i, window, cx));
@@ -619,16 +684,17 @@ impl Render for PlaylistPage {
                             }),
                             extra,
                             cx,
-                        )));
-                    col = col.child(row);
-                }
-                if self.loading_more {
-                    col = col.child(spinner(cx));
-                }
+                        )))
+                        .into_any_element()
+                }).absolute().inset_0().pr_3();
+                col = col.child(div().relative().min_h_0().flex_1()
+                    .child(scroll_viewport("pl-scroll", &self.scroll, rows, window, cx)));
                 col.on_scroll(|e, _, cx| crate::ui::cards::zoom_thumbs(e, cx, |s| &mut s.playlist_thumbnail_width)).into_any_element()
             }
         };
-        page_scroll("pl-scroll", &self.scroll).child(div().flex().items_start().gap_6().px_6().pt_6().pb_24().child(header).child(list))
+        div().size_full().flex().items_start().gap_6().px_6().pt_6().pb_4()
+            .child(div().id("pl-info").max_h_full().flex_none().overflow_y_scroll().child(header))
+            .child(div().size_full().min_w_0().flex_1().child(list))
     }
 }
 

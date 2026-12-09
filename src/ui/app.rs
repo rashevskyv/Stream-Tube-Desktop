@@ -457,7 +457,7 @@ pub enum Dialog {
     /// signing in to youtube.com in a browser, so watches reach the account
     WebSignIn,
     SaveToPlaylist(VideoItem),
-    TextPrompt { title: String, placeholder: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
+    TextPrompt { title: String, placeholder: String, initial: String, button: String, on_submit: Arc<dyn Fn(String, &mut Window, &mut App)> },
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
     /// a newer version is on GitHub
     Update,
@@ -596,7 +596,8 @@ mod favorite_playlist_tests {
 pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
-            a.dialog_input.update(cx, |i, cx| i.set_value("", window, cx));
+            let initial = if let Dialog::TextPrompt { initial, .. } = &d { initial.clone() } else { String::new() };
+            a.dialog_input.update(cx, |i, cx| i.set_value(initial, window, cx));
             if let Dialog::TextPrompt { placeholder, .. } = &d {
                 a.dialog_input.update(cx, |input, cx| input.set_placeholder(t(placeholder).to_string(), window, cx));
                 let fh = a.dialog_input.read(cx).focus_handle(cx);
@@ -609,8 +610,13 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
 }
 
 pub fn prompt_text(title: &str, placeholder: &str, window: &mut Window, cx: &mut App, f: impl Fn(String, &mut Window, &mut App) + 'static) {
+    prompt_text_with(title, placeholder, "", "Create", window, cx, f);
+}
+
+/// A text prompt that starts with `initial` in the field and names its confirm button.
+pub fn prompt_text_with(title: &str, placeholder: &str, initial: &str, button: &str, window: &mut Window, cx: &mut App, f: impl Fn(String, &mut Window, &mut App) + 'static) {
     open_dialog(
-        Dialog::TextPrompt { title: title.into(), placeholder: placeholder.into(), on_submit: Arc::new(f) },
+        Dialog::TextPrompt { title: title.into(), placeholder: placeholder.into(), initial: initial.into(), button: button.into(), on_submit: Arc::new(f) },
         window,
         cx,
     );
@@ -745,7 +751,7 @@ struct SidebarData {
     key: u64,
     /// the protected lists only (Watch later, Favorites)
     playlists: Vec<store::LocalPlaylist>,
-    subs: Vec<store::Subscription>,
+    subs: std::sync::Arc<[store::Subscription]>,
 }
 
 // GPUI copies a cached view's hitboxes into frames that reuse it, but not its
@@ -3275,7 +3281,7 @@ impl AppView {
                 let d = SidebarData {
                     key,
                     playlists: store::playlists().into_iter().filter(|p| p.protected).collect(),
-                    subs: store::subscriptions(),
+                    subs: store::subscriptions().into(),
                 };
                 self.sidebar_cache = Some(d.clone());
                 d
@@ -3443,7 +3449,7 @@ impl AppView {
             .child(entry("s-pl", "list-video", "Playlists", Route::Library, route == Route::Library, cx));
         let incognito = crate::incognito::active();
         let SidebarData { playlists, subs, .. } = if incognito {
-            SidebarData { key: 0, playlists: Vec::new(), subs: Vec::new() }
+            SidebarData { key: 0, playlists: Vec::new(), subs: Default::default() }
         } else {
             self.sidebar_data()
         };
@@ -4093,7 +4099,7 @@ impl AppView {
                     )
                     .into_any_element()
             }
-            Dialog::TextPrompt { title, .. } => div()
+            Dialog::TextPrompt { title, button, .. } => div()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -4104,7 +4110,7 @@ impl AppView {
                         this.dialog = None;
                         cx.notify();
                     }))).child(
-                        pill("dlg-ok", None, "Create", cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
+                        pill("dlg-ok", None, button.clone(), cx).bg(p.link).text_color(white()).on_click(cx.listener(|this, _, window, cx| {
                             let v = this.dialog_input.read(cx).value().to_string();
                             if let Some(Dialog::TextPrompt { on_submit, .. }) = this.dialog.take() {
                                 if !v.trim().is_empty() {

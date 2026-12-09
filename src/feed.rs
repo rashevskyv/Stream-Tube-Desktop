@@ -170,6 +170,7 @@ pub fn refresh(channel_filter: Option<Vec<String>>, progress: impl Fn(usize, usi
         .filter(|x| channel_filter.as_ref().map(|f| f.contains(&x.channel_id)).unwrap_or(true))
         .collect();
     let total = subs.len();
+    progress(0, total);
     let subs = Arc::new(subs);
     let next = Arc::new(AtomicUsize::new(0));
     let done = Arc::new(AtomicUsize::new(0));

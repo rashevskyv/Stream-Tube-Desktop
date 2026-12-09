@@ -906,16 +906,16 @@ pub fn set_profile_channel(profile_id: i64, channel_id: &str, member: bool) {
 // ───────────────────────── feed cache ─────────────────────────
 
 pub fn feed_cache_get(channel_id: &str) -> Option<(Vec<VideoItem>, i64)> {
-    let conn = db().lock();
-    conn.query_row(
-        "SELECT json, fetched_at FROM feed_cache WHERE channel_id=?1",
-        [channel_id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .and_then(|(j, t)| serde_json::from_str(&j).ok().map(|v| (v, t)))
+    let (json, fetched_at) = db().lock()
+        .query_row(
+            "SELECT json, fetched_at FROM feed_cache WHERE channel_id=?1",
+            [channel_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    serde_json::from_str(&json).ok().map(|videos| (videos, fetched_at))
 }
 
 pub fn feed_cache_put(channel_id: &str, videos: &[VideoItem]) {

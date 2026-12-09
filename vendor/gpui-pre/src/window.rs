@@ -5312,7 +5312,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
-        if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
+        // The scene clips this image anyway, so avoid allocating or uploading its texture.
+        let clipped_bounds = visible_bounds.intersect(&self.content_mask().bounds);
+        if clipped_bounds.size.width <= Pixels::ZERO || clipped_bounds.size.height <= Pixels::ZERO {
             return Ok(());
         }
         if image_bounds.size.width <= Pixels::ZERO || image_bounds.size.height <= Pixels::ZERO {

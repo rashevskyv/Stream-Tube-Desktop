@@ -121,7 +121,7 @@ pub struct Player {
     going_back: Option<String>,
     queue_serial: u64,
     queue_shuffle: bool,
-    queue_scroll_y: Option<(u64, Pixels)>,
+    queue_scroll: Option<(u64, ListOffset)>,
     pub chapters: Vec<Chapter>,
     pub heatmap: Vec<(f64, f64, f32)>,
     /// archived annotations of the current video
@@ -352,7 +352,7 @@ impl Player {
             going_back: None,
             queue_serial: 0,
             queue_shuffle: false,
-            queue_scroll_y: None,
+            queue_scroll: None,
             chapters: Vec::new(),
             heatmap: Vec::new(),
             annotations: Arc::new(Vec::new()),
@@ -872,7 +872,7 @@ impl Player {
     }
 
     pub fn play_queue_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let idx = self.sweep_watched(idx);
+        let idx = self.sweep_watched(idx, cx);
         if let Some(v) = self.queue.get(idx).cloned() {
             self.queue_pos = Some(idx);
             let id = v.id.clone();
@@ -905,7 +905,7 @@ impl Player {
         self.queue = videos;
         self.queue_pos = Some(start_idx);
         self.queue_shuffle = shuffle;
-        self.queue_scroll_y = None;
+        self.queue_scroll = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
         let Some(first) = continuation.filter(|t| !t.is_empty()) else { return };
@@ -961,7 +961,7 @@ impl Player {
         self.queue = queue;
         self.queue_pos = pos;
         self.queue_shuffle = false;
-        self.queue_scroll_y = None;
+        self.queue_scroll = None;
     }
 
     pub fn reset_queue(&mut self) {
@@ -971,7 +971,7 @@ impl Player {
     pub fn on_queue_replaced(&mut self) {
         self.queue_serial += 1;
         self.queue_shuffle = false;
-        self.queue_scroll_y = None;
+        self.queue_scroll = None;
     }
 
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
@@ -987,7 +987,7 @@ impl Player {
         self.queue_pos = retain_unwatched(&mut self.queue, self.queue_pos, watched);
         let removed = before - self.queue.len();
         if removed > 0 {
-            self.queue_scroll_y = None;
+            self.queue_scroll = None;
             cx.emit(PlayerEvent::QueueChanged);
             cx.notify();
         }
@@ -1028,18 +1028,18 @@ impl Player {
             self.queue_pos = self.queue.iter().position(|v| v.id == c.id);
         }
         self.queue_shuffle = true;
-        self.queue_scroll_y = None;
+        self.queue_scroll = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
     }
 
-    pub fn save_queue_scroll(&mut self, y: Pixels) {
-        self.queue_scroll_y = Some((self.queue_serial, y));
+    pub fn save_queue_scroll(&mut self, offset: ListOffset) {
+        self.queue_scroll = Some((self.queue_serial, offset));
     }
 
-    pub fn take_queue_scroll(&mut self) -> Option<Pixels> {
-        let (serial, y) = self.queue_scroll_y.take()?;
-        (serial == self.queue_serial).then_some(y)
+    pub fn take_queue_scroll(&mut self) -> Option<ListOffset> {
+        let (serial, offset) = self.queue_scroll.take()?;
+        (serial == self.queue_serial).then_some(offset)
     }
 
     /// A failed video decoder can leave mpv playing the audio indefinitely

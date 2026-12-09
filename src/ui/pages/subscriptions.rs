@@ -34,6 +34,14 @@ enum SubscriptionRow {
     Videos(Vec<usize>),
 }
 
+struct RowInputs {
+    videos: Arc<[VideoItem]>,
+    settings: Arc<store::Settings>,
+    kind: Kind,
+    columns: usize,
+    group_time: Option<i64>,
+}
+
 pub struct FeedPage {
     feed: FeedSnapshot,
     account_feed: Option<AccountFeed>,
@@ -43,13 +51,34 @@ pub struct FeedPage {
     progress: Arc<(AtomicUsize, AtomicUsize)>,
     scroll: ListState,
     rows: Arc<Vec<SubscriptionRow>>,
+    row_inputs: Option<RowInputs>,
     row_width: Pixels,
+    loading_cache: bool,
     loading_older: bool,
 }
 
 impl FeedPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self {
+        let loading_cache = !crate::incognito::active();
+        if loading_cache {
+            cx.spawn(async |this, cx| {
+                let (videos, updated_at) = blocking(|| crate::feed::cached_feed(None)).await;
+                let _ = this.update(cx, |page, cx| {
+                    page.loading_cache = false;
+                    if page.profile.is_none() && page.feed.updated_at.is_none() && page.account_feed.is_none() {
+                        page.feed = FeedSnapshot { videos: videos.into(), updated_at };
+                        let stale = updated_at.is_none_or(|t| crate::api::json::now() - t > 30 * 60);
+                        if !crate::incognito::active()
+                            && (crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty()))
+                        {
+                            page.refresh(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+        Self {
             feed: FeedSnapshot::default(),
             account_feed: None,
             profile: None,
@@ -58,15 +87,11 @@ impl FeedPage {
             progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             rows: Arc::new(Vec::new()),
+            row_inputs: None,
             row_width: px(0.),
+            loading_cache,
             loading_older: false,
-        };
-        s.load_cached();
-        let stale = s.feed.updated_at.map(|t| crate::api::json::now() - t > 30 * 60).unwrap_or(true);
-        if !crate::incognito::active() && (crate::api::auth::signed_in() || (stale && !store::subscriptions().is_empty())) {
-            s.refresh(cx);
         }
-        s
     }
 
     fn filter(&self) -> Option<Vec<String>> {
@@ -132,28 +157,34 @@ impl FeedPage {
         let filter = self.filter();
         let session = if profile.is_none() && !store::settings_snapshot().feed_complete { crate::api::auth::session_identity() } else { None };
         let account = session.is_some();
-        self.progress.1.store(if account { 0 } else { store::subscriptions().len() }, Ordering::SeqCst);
+        self.progress.1.store(0, Ordering::SeqCst);
         let prog = self.progress.clone();
-        // UI ticker for progress
+        let partial_filter = filter.clone();
         cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
+            let mut last_progress = (0, 0);
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                 tick += 1;
-                let (go, filter) = this
+                let (go, empty) = this
                     .update(cx, |t, cx| {
-                        cx.notify();
-                        (t.refreshing, t.filter())
+                        let progress = (t.progress.0.load(Ordering::SeqCst), t.progress.1.load(Ordering::SeqCst));
+                        if t.refreshing && progress != last_progress {
+                            last_progress = progress;
+                            cx.notify();
+                        }
+                        (t.refreshing, t.profile == profile && t.feed.videos.is_empty())
                     })
-                    .unwrap_or((false, None));
+                    .unwrap_or((false, false));
                 if !go {
                     break;
                 }
-                // show what has been fetched so far, newest first, instead of a spinner
-                if tick % 8 == 0 && !account {
+                // Seed an empty feed once. Keep cached rows steady until the refresh finishes.
+                if tick % 8 == 0 && !account && empty && last_progress.0 > 0 {
+                    let filter = partial_filter.clone();
                     let (videos, _) = blocking(move || crate::feed::cached_feed(filter.as_deref())).await;
                     let _ = this.update(cx, |t, cx| {
-                        if t.refreshing && t.profile == profile {
+                        if t.refreshing && t.profile == profile && t.feed.videos.is_empty() && !videos.is_empty() {
                             t.feed = FeedSnapshot { videos: videos.into(), updated_at: t.feed.updated_at };
                             cx.notify();
                         }
@@ -285,8 +316,8 @@ impl FeedPage {
         }).detach();
     }
 
-    fn update_rows(&mut self, rows: Vec<SubscriptionRow>, width: Pixels, window: &mut Window, cx: &Context<Self>) {
-        if self.rows.as_ref() == &rows && self.row_width == width {
+    fn update_rows(&mut self, rows: Arc<Vec<SubscriptionRow>>, width: Pixels, window: &mut Window, cx: &Context<Self>) {
+        if self.row_width == width && (Arc::ptr_eq(&self.rows, &rows) || self.rows == rows) {
             return;
         }
         let old = self.rows.len();
@@ -297,10 +328,10 @@ impl FeedPage {
         }
         if self.row_width != width {
             self.scroll.remeasure();
-        } else if let Some(first) = self.rows.iter().zip(&rows).position(|(old, new)| old != new) {
+        } else if let Some(first) = self.rows.iter().zip(rows.iter()).position(|(old, new)| old != new) {
             self.scroll.remeasure_items(first..shared);
         }
-        self.rows = Arc::new(rows);
+        self.rows = rows;
         self.row_width = width;
         let estimate = width * (9. / 16.) + window.rem_size() * 7.0 + grid_row_gap();
         let state = self.scroll.clone();
@@ -326,7 +357,7 @@ impl Render for FeedPage {
         let width = content_width(cx) - if show_panel { panel_w } else { px(0.) };
         let min_width = if self.kind == Kind::Shorts { 200.0 } else { 300.0 };
         let (columns, card_w) = grid_columns(width, min_width, window.rem_size());
-        if store::subscriptions().is_empty() && !crate::api::auth::signed_in() {
+        if !self.loading_cache && !crate::api::auth::signed_in() && store::subscriptions().is_empty() {
             return div().size_full().p_6().child(
                     div()
                         .flex()
@@ -412,22 +443,34 @@ impl Render for FeedPage {
             );
         let kind = self.kind;
         let videos = self.feed.videos.clone();
-        let filtered = videos.iter().enumerate()
-            .filter(|(_, v)| !store::is_filtered(v, &s))
-            .filter(|(_, v)| !(s.hide_watched_in_feed && is_watched(&v.id, cx)))
-            .filter(|(_, v)| !(s.feed_hide_watch_later && store::in_watch_later(&v.id)))
-            .filter(|(_, v)| match kind {
-                Kind::All => true,
-                Kind::Videos => !v.is_short && !v.is_live,
-                Kind::Shorts => v.is_short,
-                Kind::Live => v.is_live || v.is_upcoming,
+        let group_time = (s.feed_group_by_day && kind != Kind::Shorts).then(crate::api::json::now);
+        let cache_rows = !s.hide_watched_in_feed && !s.feed_hide_watch_later;
+        let rows = if cache_rows && self.row_inputs.as_ref().is_some_and(|prev| {
+            Arc::ptr_eq(&prev.videos, &videos) && Arc::ptr_eq(&prev.settings, &s)
+                && prev.kind == kind && prev.columns == columns && prev.group_time == group_time
+        }) {
+            self.rows.clone()
+        } else {
+            let filtered = videos.iter().enumerate()
+                .filter(|(_, v)| !store::is_filtered(v, &s))
+                .filter(|(_, v)| !(s.hide_watched_in_feed && is_watched(&v.id, cx)))
+                .filter(|(_, v)| !(s.feed_hide_watch_later && store::in_watch_later(&v.id)))
+                .filter(|(_, v)| match kind {
+                    Kind::All => true,
+                    Kind::Videos => !v.is_short && !v.is_live,
+                    Kind::Shorts => v.is_short,
+                    Kind::Live => v.is_live || v.is_upcoming,
+                });
+            self.row_inputs = cache_rows.then(|| RowInputs {
+                videos: videos.clone(), settings: s.clone(), kind, columns, group_time,
             });
-        let rows = subscription_rows(filtered, columns, s.feed_group_by_day && kind != Kind::Shorts, crate::api::json::now());
+            Arc::new(subscription_rows(filtered, columns, group_time.is_some(), group_time.unwrap_or_default()))
+        };
         self.update_rows(rows, card_w, window, cx);
 
         let rows = self.rows.clone();
         let body = if rows.is_empty() {
-            if self.refreshing {
+            if self.loading_cache || self.refreshing {
                 spinner(cx).into_any_element()
             } else if kind == Kind::Shorts && !s.feed_include_shorts && (self.profile.is_some() || self.account_feed.is_none()) {
                 // Shorts are only fetched when the feed includes them (#275): say so
@@ -577,7 +620,9 @@ mod feed_selection_tests {
             progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             rows: Arc::new(Vec::new()),
+            row_inputs: None,
             row_width: px(0.),
+            loading_cache: false,
             loading_older: false,
         };
 

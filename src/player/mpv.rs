@@ -117,6 +117,7 @@ const EV_PLAYBACK_RESTART: c_int = 21;
 const RP_API_TYPE: c_int = 1;
 const RP_NEXT_FRAME_INFO: c_int = 11;
 const RP_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RP_SKIP_RENDERING: c_int = 13;
 const RP_SW_SIZE: c_int = 17;
 const RP_SW_FORMAT: c_int = 18;
 const RP_SW_STRIDE: c_int = 19;
@@ -125,6 +126,7 @@ const RENDER_UPDATE_FRAME: u64 = 1;
 const FRAME_PRESENT: u64 = 1;
 const FRAME_REDRAW: u64 = 2;
 const FRAME_REPEAT: u64 = 4;
+const FRAME_BLOCK_VSYNC: u64 = 8;
 
 #[repr(C)]
 #[derive(Default)]
@@ -631,12 +633,24 @@ impl Mpv {
             let r = render.clone();
             let frame_cb = events.clone();
             let rc_ptr = RenderCtx(rctx);
+            let refresh_period = std::time::Duration::from_secs_f64(
+                1.0 / crate::display::refresh_hz().unwrap_or(60.0),
+            );
             let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                 let rc_ptr = rc_ptr;
                 let (_, f) = lib().unwrap();
                 let mut buf: Vec<Block> = Vec::new();
                 let mut last_size = (0u32, 0u32);
+                let mut next_display_frame = std::time::Instant::now();
                 let fmt = CString::new("bgr0").unwrap();
+                let mut no_block: c_int = 0;
+                let mut skip: c_int = 1;
+                let no_wait_ptr = (&raw mut no_block).cast();
+                let mut skip_params = [
+                    mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: no_wait_ptr },
+                    mpv_render_param { kind: RP_SKIP_RENDERING, data: (&raw mut skip).cast() },
+                    mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                ];
                 loop {
                     {
                         let mut w = r.wake.lock();
@@ -656,6 +670,25 @@ impl Mpv {
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
+                    let mut info = RenderFrameInfo::default();
+                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
+                    if info_result >= 0 && info.flags & FRAME_BLOCK_VSYNC != 0 {
+                        // The software renderer has no swap chain to pace display-synced frames.
+                        let now = std::time::Instant::now();
+                        let deadline = next_display_frame.max(now);
+                        std::thread::sleep(deadline - now);
+                        next_display_frame = deadline + refresh_period;
+                    }
+                    // Keep libmpv's timing and reuse the image already sent to GPUI.
+                    if info_result >= 0
+                        && info.flags & (FRAME_REPEAT | FRAME_REDRAW) == FRAME_REPEAT
+                        && !forced
+                        && (w, h) == last_size
+                        && (f.rc_render)(rc_ptr.0, skip_params.as_mut_ptr()) >= 0
+                    {
+                        continue;
+                    }
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;
                     let blocks = bytes.div_ceil(64);
@@ -668,23 +701,20 @@ impl Mpv {
                     }
                     let mut size = [w as c_int, h as c_int];
                     let mut stride_v: usize = stride;
-                    let mut no_block: c_int = 0;
                     let mut params = [
                         mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
                         mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
                         mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: no_wait_ptr },
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
                     let t0 = std::time::Instant::now();
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
                     let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
                     crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
                     crate::perf::add(&crate::perf::MPV_FRAMES, 1);
                     if rc < 0 {
+                        last_size = (0, 0);
                         continue;
                     }
                     // one pass: copy each pixel out with its padding byte set to opaque
