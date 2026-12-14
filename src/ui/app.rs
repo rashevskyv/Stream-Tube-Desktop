@@ -4779,6 +4779,16 @@ impl Render for AppView {
                     .children(sidebar)
                     .child({
                         // empty space left and right of the page (Settings -> Tweaks); the video pages keep the full width
+                        // the margins belong to the monitor size the window is on
+                        let center = window.bounds().center();
+                        if let Some(d) = cx.displays().into_iter().find(|d| d.bounds().contains(&center)).or_else(|| window.display(cx)) {
+                            let name = |d: &std::rc::Rc<dyn PlatformDisplay>| {
+                                let sz = d.bounds().size;
+                                (format!("{}x{}", f32::from(sz.width).round(), f32::from(sz.height).round()), f32::from(sz.width) / f32::from(sz.height).max(1.))
+                            };
+                            let widest = cx.displays().iter().map(name).max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0).unwrap_or_default();
+                            store::switch_margin_display(&name(&d).0, &widest);
+                        }
                         let st = store::settings_snapshot();
                         let w: f32 = window.viewport_size().width.into();
                         // Settings is centered with empty space of its own, and the margin editor lives there:

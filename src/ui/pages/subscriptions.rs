@@ -375,11 +375,15 @@ impl Render for FeedPage {
                 .into_any_element();
         }
         let profiles = store::profiles();
+        // three groups (source, channel profile, kind); a group never breaks in the middle,
+        // the groups wrap as whole blocks
+        let group = || div().flex().items_center().gap_2().flex_shrink_0();
+        let mut src = group();
         let mut bar = div().flex().items_center().gap_2().flex_wrap();
         if crate::api::auth::signed_in() {
             // the feed built from every channel, or the one YouTube makes
             for (id, label, complete) in [("src-all", "All videos from channels", true), ("src-yt", "YouTube's feed", false)] {
-                bar = bar.child(chip(id, t(label), s.feed_complete == complete, cx).on_click(cx.listener(move |this, _, _, cx| {
+                src = src.child(chip(id, t(label), s.feed_complete == complete, cx).on_click(cx.listener(move |this, _, _, cx| {
                     if store::settings_snapshot().feed_complete != complete {
                         store::update_settings(|s| s.feed_complete = complete);
                         this.account_feed = None;
@@ -389,7 +393,6 @@ impl Render for FeedPage {
                     }
                 })));
             }
-            bar = bar.child(div().w(px(1.)).h_6().bg(p.border).mx_2());
         }
         bar = bar.child(chip("pf-all", t("All channels"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
             t.select_profile(None, cx);
@@ -400,12 +403,12 @@ impl Render for FeedPage {
                 t.select_profile(Some(id), cx);
             })));
         }
-        bar = bar.child(div().w(px(1.)).h_6().bg(p.border).mx_2());
+        let mut kinds = group();
         for (k, l) in [(Kind::All, "All"), (Kind::Videos, "Videos"), (Kind::Shorts, "Shorts"), (Kind::Live, "Live")] {
             if k == Kind::Shorts && s.hide_shorts {
                 continue;
             }
-            bar = bar.child(chip(SharedString::from(format!("k-{l}")), t(l), self.kind == k, cx).on_click(cx.listener(move |t, _, _, cx| {
+            kinds = kinds.child(chip(SharedString::from(format!("k-{l}")), t(l), self.kind == k, cx).on_click(cx.listener(move |t, _, _, cx| {
                 t.kind = k;
                 cx.notify();
             })));
@@ -413,16 +416,19 @@ impl Render for FeedPage {
         let (done, total) = (self.progress.0.load(Ordering::SeqCst), self.progress.1.load(Ordering::SeqCst));
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap_4()
+            .gap_x_6()
+            .gap_y_3()
             .pb_4()
-            .child(bar)
+            .child(div().flex().flex_wrap().items_center().gap_x_6().gap_y_3().children(crate::api::auth::signed_in().then_some(src)).child(bar).child(kinds))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
+                    .flex_shrink_0()
+                    .ml_auto()
                     .when_some(self.feed.updated_at.filter(|_| !self.refreshing), |d, t| d.child(div().text_xs().text_color(p.text2).child(tf!("Updated {0}", crate::api::json::relative_from_ts(t)))))
                     .when(self.refreshing || self.loading_older, |d| {
                         let frac = if total == 0 { 0. } else { (done as f32 / total as f32).min(1.) };
@@ -659,18 +665,105 @@ mod feed_selection_tests {
 
 // ───────────────────────── manage channels & profiles ─────────────────────────
 
+#[derive(Clone, Copy, PartialEq)]
+enum ChannelSort {
+    Name,
+    LastUpload,
+    Country,
+}
+
 pub struct ChannelsPage {
     filter: Entity<InputState>,
+    days: Entity<InputState>,
     scroll: ScrollHandle,
     profile: Option<i64>,
+    sort: ChannelSort,
+    inactive_only: bool,
+    stats: crate::channel_stats::Stats,
+    /// (done, total) while channels are being checked
+    checking: Option<Arc<(AtomicUsize, AtomicUsize)>>,
 }
 
 impl ChannelsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter channels")));
         cx.observe(&filter, |_, _, cx| cx.notify()).detach();
-        Self { filter, scroll: ScrollHandle::new(), profile: None }
+        let saved = store::settings_snapshot().inactive_channel_days.to_string();
+        let days = cx.new(|cx| InputState::new(window, cx).default_value(saved));
+        cx.observe(&days, |_, days, cx| {
+            if let Ok(n) = days.read(cx).value().trim().parse::<u32>() {
+                if n > 0 && n != store::settings_snapshot().inactive_channel_days {
+                    store::update_settings(|s| s.inactive_channel_days = n);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            filter,
+            days,
+            scroll: ScrollHandle::new(),
+            profile: None,
+            sort: ChannelSort::Name,
+            inactive_only: false,
+            stats: crate::channel_stats::load(),
+            checking: None,
+        }
     }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
+        if self.checking.is_some() {
+            return;
+        }
+        let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        self.checking = Some(progress.clone());
+        cx.spawn(async move |this, cx| {
+            let shown = progress.clone();
+            let work = blocking(move || {
+                crate::channel_stats::scan(move |done, total| {
+                    shown.0.store(done, Ordering::Relaxed);
+                    shown.1.store(total, Ordering::Relaxed);
+                })
+            });
+            let ticker = this.clone();
+            let mut tick = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    if ticker.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            });
+            work.await;
+            drop(std::mem::replace(&mut tick, Task::ready(())));
+            let _ = this.update(cx, |this, cx| {
+                this.checking = None;
+                this.stats = crate::channel_stats::load();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// Unsubscribes from all of `ids`, here and (one at a time) on the YouTube account.
+fn unsubscribe_many(ids: Vec<String>, cx: &mut App) {
+    for id in &ids {
+        store::unsubscribe(id);
+    }
+    toast(cx, tf!("Unsubscribed from {0}", ids.len()));
+    cx.refresh_windows();
+    if !crate::api::auth::signed_in() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let failed = blocking(move || ids.iter().filter(|id| crate::api::auth::subscribe(id, false).is_err()).count()).await;
+        if failed > 0 {
+            let _ = cx.update(|cx| toast(cx, format!("{}: {failed}", t("Couldn't update the subscription on your YouTube account"))));
+        }
+    })
+    .detach();
 }
 
 impl Render for ChannelsPage {
@@ -681,7 +774,61 @@ impl Render for ChannelsPage {
         localize_placeholder(&self.filter, "Filter channels", window, cx);
         let p = pal(cx);
         let q = self.filter.read(cx).value().to_lowercase();
-        let subs: Vec<store::Subscription> = store::subscriptions().into_iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect();
+        let days = store::settings_snapshot().inactive_channel_days;
+        let now = crate::api::json::now();
+        let last = |id: &str| self.stats.get(id).and_then(|s| s.last_upload);
+        let country = |id: &str| self.stats.get(id).and_then(|s| s.country.clone()).unwrap_or_default();
+        let mut subs: Vec<store::Subscription> = store::subscriptions()
+            .into_iter()
+            .filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q) || country(&s.channel_id).to_lowercase().contains(&q))
+            .filter(|s| !self.inactive_only || crate::channel_stats::is_inactive(last(&s.channel_id), now, days))
+            .collect();
+        // stable sorts over a list already ordered by name; unknown values go last
+        match self.sort {
+            ChannelSort::Name => {}
+            ChannelSort::LastUpload => subs.sort_by_key(|s| last(&s.channel_id).unwrap_or(i64::MAX)),
+            ChannelSort::Country => subs.sort_by_cached_key(|s| {
+                let c = country(&s.channel_id);
+                (c.is_empty(), c)
+            }),
+        }
+        let mut tools = div().flex().items_center().gap_2().flex_wrap().text_sm().text_color(p.text);
+        for (id, label, sort) in [("cs-name", "By name", ChannelSort::Name), ("cs-last", "Oldest upload first", ChannelSort::LastUpload), ("cs-country", "By country", ChannelSort::Country)] {
+            tools = tools.child(chip(id, t(label), self.sort == sort, cx).on_click(cx.listener(move |this, _, _, cx| {
+                this.sort = sort;
+                cx.notify();
+            })));
+        }
+        let check_label: SharedString = match &self.checking {
+            Some(c) => tf!("Loading {0}/{1}…", c.0.load(Ordering::Relaxed), c.1.load(Ordering::Relaxed)).into(),
+            None => t("Check channels").into(),
+        };
+        tools = tools.child(pill("cs-check", Some("refresh-cw"), check_label, cx).on_click(cx.listener(|this, _, _, cx| this.check(cx))));
+        let mut inactive = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .text_sm()
+            .text_color(p.text)
+            .child(chip("cs-inactive", t("No uploads for more than, days:"), self.inactive_only, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.inactive_only = !this.inactive_only;
+                if this.inactive_only && this.stats.is_empty() {
+                    this.check(cx);
+                }
+                cx.notify();
+            })))
+            .child(div().w(px(90.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.days).appearance(false)));
+        if self.inactive_only && self.checking.is_none() && !subs.is_empty() {
+            let ids: Vec<String> = subs.iter().map(|s| s.channel_id.clone()).collect();
+            let label = tf!("Unsubscribe from shown ({0})", ids.len());
+            inactive = inactive.child(pill("cs-unsub", Some("user-minus"), label.clone(), cx).on_click(move |_, window, cx| {
+                let ids = ids.clone();
+                confirm(&label, t("These channels will be removed from your subscriptions, also on your YouTube account."), t("Unsubscribe"), window, cx, move |_, cx| {
+                    unsubscribe_many(ids.clone(), cx);
+                });
+            }));
+        }
         let profiles = store::profiles();
         let cur_profile = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id).cloned());
         let mut pbar = div().flex().items_center().gap_2().flex_wrap().child(chip("mp-none", t("All"), self.profile.is_none(), cx).on_click(cx.listener(|t, _, _, cx| {
@@ -746,6 +893,15 @@ impl Render for ChannelsPage {
                             .text_color(p.text)
                             .cursor_pointer()
                             .child(s.name.clone())
+                            .when_some(self.stats.get(&s.channel_id), |d, stat| {
+                                let upload = match stat.last_upload {
+                                    Some(0) => Some(t("No videos").to_string()),
+                                    Some(ts) => Some(crate::api::json::relative_from_ts(ts)),
+                                    None => None,
+                                };
+                                let line: Vec<String> = upload.into_iter().chain(stat.country.clone().filter(|c| !c.is_empty())).collect();
+                                d.child(div().text_sm().opacity(0.6).child(line.join(" · ")))
+                            })
                             .on_click(move |_, window, cx| navigate(Route::Channel(cid.clone()), window, cx)),
                     )
                     .when_some(in_profile.zip(pid), |d, (inp, pid)| {
@@ -797,6 +953,8 @@ impl Render for ChannelsPage {
                             .child(div().w(px(260.)).px_3().py_1().rounded_full().border_1().border_color(p.border).child(Input::new(&self.filter).appearance(false).cleanable(true))),
                     )
                     .child(pbar)
+                    .child(tools)
+                    .child(inactive)
                     .child(list),
             ),
         )

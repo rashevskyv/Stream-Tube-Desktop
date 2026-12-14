@@ -1683,6 +1683,9 @@ impl WatchPage {
                     .items_center()
                     .gap_1()
                     .px_2()
+                    // a list item is sized by its content unless told otherwise: a long title would push the cross out
+                    .w_full()
+                    .overflow_hidden()
                     .drag_over::<QueueDrag>(move |s, _, _, _| s.border_t_2().border_color(p.accent))
                     .on_drop(move |d: &QueueDrag, _, cx| { let from = d.0; plm.update(cx, |p, cx| p.move_queue_item(from, i, cx)); })
                     .child(
@@ -1692,7 +1695,8 @@ impl WatchPage {
                             .cursor_grab()
                             .text_color(p.text2)
                             .hover(move |s| s.text_color(p.text))
-                            .child(icon("grip-vertical"))
+                            // an svg paints only with its own colour
+                            .child(icon("grip-vertical").size_4().text_color(p.text2))
                             .on_drag(QueueDrag(i), move |_, _, _, cx| cx.new(|_| QueueDragView(drag_title.clone()))),
                     )
                     .child(div().w_5().text_xs().text_color(p.text2).text_center().child(if pos == Some(i) { "▶".to_string() } else { (i + 1).to_string() }))

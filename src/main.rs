@@ -3,6 +3,7 @@ mod api;
 mod assets;
 mod display;
 mod downloads;
+mod channel_stats;
 mod feed;
 mod i18n;
 mod idle_inhibit;

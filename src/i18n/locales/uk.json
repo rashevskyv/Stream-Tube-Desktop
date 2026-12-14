@@ -1037,5 +1037,12 @@
   "All videos from channels": "Усі відео з каналів",
   "YouTube's feed": "Стрічка YouTube",
   "Show videos in Watch later": "Показувати відео з «Дивитись пізніше»",
-  "Remove videos watched past this share, %": "Видалити відео, переглянуті понад цей відсоток, %"
+  "Remove videos watched past this share, %": "Видалити відео, переглянуті понад цей відсоток, %",
+  "By name": "За назвою",
+  "Oldest upload first": "Спочатку давно неактивні",
+  "By country": "За країною",
+  "Check channels": "Перевірити канали",
+  "No uploads for more than, days:": "Без нових відео понад, днів:",
+  "Unsubscribe from shown ({0})": "Відписатися від показаних ({0})",
+  "These channels will be removed from your subscriptions, also on your YouTube account.": "Ці канали зникнуть із ваших підписок, також в обліковому записі YouTube."
 }

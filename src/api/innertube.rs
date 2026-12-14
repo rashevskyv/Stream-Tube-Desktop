@@ -768,6 +768,22 @@ pub fn browse(browse_id: &str, params: Option<&str>) -> Result<Value> {
     call("browse", body)
 }
 
+/// The country the channel's "About" panel names; empty when it names none.
+pub fn channel_country(channel_id: &str) -> Result<String> {
+    use crate::api::json::find;
+    let r = browse(channel_id, None)?;
+    let token = r
+        .get("header")
+        .and_then(|h| find(h, "showEngagementPanelEndpoint"))
+        .and_then(|p| find(p, "continuationCommand"))
+        .and_then(|c| c.get("token"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("no About panel"))?;
+    let about = call("browse", json!({ "continuation": token }))?;
+    let model = find(&about, "aboutChannelViewModel").ok_or_else(|| anyhow!("no About data"))?;
+    Ok(model.get("country").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
 pub fn browse_continue(token: &str) -> Result<Page> {
     let r = call("browse", json!({ "continuation": token }))?;
     Ok(collect_items(&r))

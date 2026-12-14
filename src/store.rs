@@ -67,6 +67,13 @@ pub struct Settings {
     /// empty space left and right of every page, in percent of the window width
     pub margin_left_pct: u32,
     pub margin_right_pct: u32,
+    /// the monitor size ("2560x1440") the two margins above belong to
+    pub margin_display: String,
+    pub margins_migrated: bool,
+    /// margins (left, right) saved for the other monitor sizes; a new size starts with none
+    pub margins_by_display: HashMap<String, (u32, u32)>,
+    /// theater mode and its full-height option, per monitor size like the margins
+    pub theater_by_display: HashMap<String, (bool, bool)>,
     // Region
     pub region: String,
     pub language: String,
@@ -136,6 +143,8 @@ pub struct Settings {
     pub search_history_enabled: bool,
     /// the History page leaves Shorts out of its lists
     pub history_hide_shorts: bool,
+    /// a channel with no upload for this many days counts as inactive
+    pub inactive_channel_days: u32,
     /// look for a new version on GitHub at startup
     pub check_updates: bool,
     // Subscriptions
@@ -285,6 +294,10 @@ impl Default for Settings {
             playlist_thumbnail_width: 168,
             margin_left_pct: 0,
             margin_right_pct: 0,
+            margin_display: String::new(),
+            margins_migrated: false,
+            margins_by_display: HashMap::new(),
+            theater_by_display: HashMap::new(),
             region: "US".into(),
             language: "en".into(),
             original_video_titles: false,
@@ -352,6 +365,7 @@ impl Default for Settings {
             history_enabled: true,
             search_history_enabled: true,
             history_hide_shorts: false,
+            inactive_channel_days: 365,
             check_updates: true,
             feed_source: "full".into(),
             feed_include_shorts: false,
@@ -519,6 +533,36 @@ fn normalize_settings(s: &mut Settings) {
     if let Some(sp) = &mut s.last_speed {
         *sp = sp.clamp(0.1, 5.0);
     }
+}
+
+/// The window moved to a monitor of another size: keep the margins of the old one and
+/// load those of the new one (none the first time). The first call adopts the saved margins.
+pub fn switch_margin_display(key: &str, widest: &str) {
+    let cur = settings_snapshot();
+    if cur.margin_display == key && cur.margins_migrated {
+        return;
+    }
+    update_settings(|s| {
+        // margins made before they were saved per monitor were made for a wide one: give them to the widest
+        if !s.margins_migrated {
+            s.margins_migrated = true;
+            s.margin_display = widest.to_string();
+            s.margins_by_display.clear();
+            s.theater_by_display.clear();
+        }
+        if !s.margin_display.is_empty() && s.margin_display != key {
+            let old = (s.margin_left_pct, s.margin_right_pct);
+            let old_theater = (s.theater_mode, s.theater_full_height);
+            let old_key = std::mem::take(&mut s.margin_display);
+            s.theater_by_display.insert(old_key.clone(), old_theater);
+            s.margins_by_display.insert(old_key, old);
+            let (l, r) = s.margins_by_display.get(key).copied().unwrap_or((0, 0));
+            s.margin_left_pct = l.min(MAX_MARGIN_PCT);
+            s.margin_right_pct = r.min(MAX_MARGIN_PCT);
+            (s.theater_mode, s.theater_full_height) = s.theater_by_display.get(key).copied().unwrap_or((false, false));
+        }
+        s.margin_display = key.to_string();
+    });
 }
 
 pub fn settings_snapshot() -> Arc<Settings> {
