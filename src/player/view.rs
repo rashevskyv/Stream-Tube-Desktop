@@ -2765,6 +2765,36 @@ impl PlayerView {
                         t.player.update(cx, |p, cx| p.start_vot(code, cx));
                     })));
                 }
+                // − / + step through the same volumes the settings page offers
+                let cur = store::settings_snapshot().vot_original_volume;
+                let volumes = crate::api::vot::ORIGINAL_VOLUMES.iter().map(|&(v, _)| v);
+                let lower = volumes.clone().filter(|&v| v < cur).last();
+                let higher = volumes.clone().find(|&v| v > cur);
+                let step = |id: &'static str, label: &'static str, to: Option<u32>| {
+                    div().id(id).px_3().py_1().rounded_md().bg(hsla(0., 0., 1., 0.15)).text_color(white()).child(label).map(|b| match to {
+                        Some(v) => b.cursor_pointer().on_click(cx.listener(move |t, _, _, cx| {
+                            t.player.update(cx, |p, cx| {
+                                p.set_vot_original_volume(v);
+                                cx.notify()
+                            });
+                            cx.notify();
+                        })),
+                        None => b.opacity(0.35),
+                    })
+                };
+                panel = panel
+                    .child(div().px_3().pt_2().text_color(white()).text_sm().child(translate("Original audio under the translation")))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .py_2()
+                            .child(step("vot-vol-dec", "−", lower))
+                            .child(div().text_color(white()).text_sm().child(format!("{cur}%")))
+                            .child(step("vot-vol-inc", "+", higher)),
+                    );
             }
             Menu::Equalizer => {
                 let cur = store::settings_snapshot().eq_preset.clone();

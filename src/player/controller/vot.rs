@@ -173,15 +173,36 @@ impl Player {
             Vot::On(url) => Some(url.clone()),
             _ => None,
         };
-        let original = store::settings_snapshot().vot_original_volume.min(100) as f64 / 100.0;
         // audio-add waits on the network: keep it off the UI thread
-        std::thread::spawn(move || mix_translation(&mpv, url, original));
+        std::thread::spawn(move || mix_translation(&mpv, url));
+    }
+
+    /// Sets how loud the original stays under the translation; a playing mix changes
+    /// at once, without loading the translation again.
+    pub fn set_vot_original_volume(&self, percent: u32) {
+        store::update_settings(|s| s.vot_original_volume = percent);
+        let Some(mpv) = &self.mpv else { return };
+        if let Some(graph) = mpv.get_string("lavfi-complex").and_then(|g| with_original_volume(&g, original_volume())) {
+            mpv.set("lavfi-complex", &graph);
+        }
     }
 }
 
+/// The original voice's volume under the translation, 0–1.
+fn original_volume() -> f64 {
+    store::settings_snapshot().vot_original_volume.min(100) as f64 / 100.0
+}
+
+/// The mix `graph` with the original track (its first `volume`) set to `original`.
+fn with_original_volume(graph: &str, original: f64) -> Option<String> {
+    let (head, tail) = graph.split_once("volume=")?;
+    let (_, rest) = tail.split_once("[a0]")?;
+    Some(format!("{head}volume={original}[a0]{rest}"))
+}
+
 /// Drops any earlier translation track, then (with a `url`) adds the translation
-/// and plays it over the original turned down to `original` (0–1).
-fn mix_translation(mpv: &Mpv, url: Option<String>, original: f64) {
+/// and plays it over the turned-down original.
+fn mix_translation(mpv: &Mpv, url: Option<String>) {
     let externals = external_audio_tracks(mpv);
     let had_mix = !externals.is_empty() || mpv.get_string("lavfi-complex").is_some_and(|s| !s.is_empty());
     mpv.set("lavfi-complex", "");
@@ -214,6 +235,7 @@ fn mix_translation(mpv: &Mpv, url: Option<String>, original: f64) {
         let _ = mpv.command_sync(&["audio-remove", &tid]);
         return;
     }
+    let original = original_volume(); // read now: it may have changed while audio-add waited
     mpv.set(
         "lavfi-complex",
         &format!("[aid{aid}]volume={original}[a0];[aid{tid}]volume=1[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0[ao]"),
@@ -230,4 +252,16 @@ fn external_audio_tracks(mpv: &Mpv) -> Vec<String> {
         })
         .filter_map(|i| mpv.get_string(&format!("track-list/{i}/id")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_original_volume;
+
+    #[test]
+    fn only_the_original_volume_changes() {
+        let graph = "[aid1]volume=0.2[a0];[aid2]volume=1[a1];[a0][a1]amix=inputs=2[ao]";
+        assert_eq!(with_original_volume(graph, 0.5).unwrap(), graph.replace("volume=0.2", "volume=0.5"));
+        assert_eq!(with_original_volume("", 0.5), None);
+    }
 }

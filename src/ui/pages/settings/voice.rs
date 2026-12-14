@@ -5,9 +5,6 @@ use gpui_kit::*;
 
 /// The dub languages offered: code ("" = off) and English name.
 const DUB_LANGUAGES: &[(&str, &str)] = &[("", "Off"), ("uk", "Ukrainian"), ("ru", "Russian"), ("en", "English")];
-/// How loud (%) the original voice stays under the translation.
-const ORIGINAL_VOLUMES: &[(u32, &str)] = &[(0, "0%"), (10, "10%"), (20, "20%"), (35, "35%"), (50, "50%")];
-
 /// `(code, name)` pairs with owned codes, as `SettingsPage::choice` takes them for a `String` setting.
 fn owned(list: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
     list.iter().map(|&(code, name)| (code.to_string(), name)).collect()
@@ -49,7 +46,7 @@ impl SettingsPage {
         .child(row(
             "Original audio under the translation",
             "Volume of the original voice while the translation plays",
-            self.choice("vot-vol", ORIGINAL_VOLUMES, s.vot_original_volume, |s, v| s.vot_original_volume = v, cx),
+            self.choice("vot-vol", crate::api::vot::ORIGINAL_VOLUMES,s.vot_original_volume, |s, v| s.vot_original_volume = v, cx),
             cx,
         ))
     }

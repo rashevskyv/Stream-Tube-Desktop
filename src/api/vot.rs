@@ -24,6 +24,8 @@ const CHUNK: u64 = 4 * 1024 * 1024;
 
 /// The languages Yandex voices translations in: code and English name.
 pub const LANGUAGES: &[(&str, &str)] = &[("ru", "Russian"), ("en", "English"), ("kk", "Kazakh")];
+/// How loud (%) the original voice can stay under the translation, quietest first.
+pub const ORIGINAL_VOLUMES: &[(u32, &str)] = &[(0, "0%"), (10, "10%"), (20, "20%"), (35, "35%"), (50, "50%")];
 
 pub enum Poll {
     /// the translated audio's URL
