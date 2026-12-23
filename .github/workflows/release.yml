@@ -58,11 +58,17 @@ jobs:
 
   android:
     needs: check
+    # fork builds ("-dk." versions) have no Android signing key and ship no APK
+    if: ${{ !contains(github.ref_name, '-dk.') }}
     uses: ./.github/workflows/android.yml
     secrets: inherit
 
   publish:
     needs: [check, linux, windows, android]
+    # a skipped android job must not skip publishing; a failed one must
+    if: >-
+      ${{ !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success'
+      && (needs.android.result == 'success' || (needs.android.result == 'skipped' && contains(github.ref_name, '-dk.'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the draft release and upload its files
