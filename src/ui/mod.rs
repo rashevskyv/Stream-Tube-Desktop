@@ -325,8 +325,8 @@ pub fn spinner(cx: &App) -> impl IntoElement {
         .justify_center()
         .py_8()
         .child(
-            // no spin: a repeating animation asks for a new frame every vsync, and that
-            // re-lays-out the whole page that shows it (hundreds of ms on the watch page)
+            // no spin: every frame of a repeating animation re-lays-out the whole page
+            // that shows it (hundreds of ms on the watch page)
             icon("loader-circle").size_8().text_color(p.text2),
         )
 }
@@ -432,7 +432,7 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
         return div().size(size).flex_none().into_any_element();
     }
     match url {
-        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u)))
+        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u))).lazy()
             .size(size)
             .flex_none()
             .rounded_full()

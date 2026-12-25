@@ -422,9 +422,6 @@ pub enum MpvEvent {
 pub enum PropValue {
     Double(f64),
     Flag(bool),
-    /// A string property (for example `hwdec-current`). Nothing reads it yet,
-    /// but the event is kept instead of being silently dropped.
-    #[allow(dead_code)]
     Str(String),
     Cache { ranges: Vec<(f64, f64)>, disk_bytes: u64 },
 }
@@ -445,6 +442,7 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("dheight", MPV_FORMAT_DOUBLE),
     ("container-fps", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
+    ("audio-device-list", MPV_FORMAT_STRING),
 ];
 
 #[cfg(windows)]
@@ -491,6 +489,9 @@ pub struct Mpv {
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
+
+/// The shortest time between two rendered pictures (60 a second).
+const MIN_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_400);
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
     let shared = unsafe { &*(ctx as *const RenderShared) };
@@ -627,6 +628,7 @@ impl Mpv {
                 let mut buf: Vec<Block> = Vec::new();
                 let mut last_size = (0u32, 0u32);
                 let mut next_display_frame = std::time::Instant::now();
+                let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
                 let fmt = CString::new("bgr0").unwrap();
                 let mut no_block: c_int = 0;
                 let mut skip: c_int = 1;
@@ -652,12 +654,30 @@ impl Mpv {
                     if flags & RENDER_UPDATE_FRAME == 0 && !forced {
                         continue;
                     }
+                    let next_frame_info = || {
+                        let mut info = RenderFrameInfo::default();
+                        let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                        let result = (f.rc_get_info)(rc_ptr.0, param);
+                        (result, info)
+                    };
+                    let (mut info_result, mut info) = next_frame_info();
+                    // At most 60 pictures a second: a 60 fps video at 2x would otherwise
+                    // render, copy and upload 120 full frames a second and fall behind
+                    // (stutter, then freezes). mpv drops the frames that arrive meanwhile
+                    // and the next render shows the newest one. Display-synced frames are
+                    // paced to the monitor below instead, which may be faster than 60 Hz.
+                    if !forced && !(info_result >= 0 && info.flags & FRAME_BLOCK_VSYNC != 0) {
+                        let since = last_render.elapsed();
+                        if since < MIN_FRAME_INTERVAL {
+                            std::thread::sleep(MIN_FRAME_INTERVAL - since);
+                            // a newer frame may have come in meanwhile
+                            (info_result, info) = next_frame_info();
+                        }
+                    }
+                    last_render = std::time::Instant::now();
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
                     if info_result >= 0 && info.flags & FRAME_BLOCK_VSYNC != 0 {
                         // The software renderer has no swap chain to pace display-synced frames.
                         let now = std::time::Instant::now();

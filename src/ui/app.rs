@@ -269,6 +269,9 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
         _ => None,
     };
     app.update(cx, |a, cx| {
+        if a.scroll_to_player(cx) {
+            return;
+        }
         let owns = |t: &Tab| t.player.as_ref() == Some(player) || video.as_ref().is_some_and(|v| matches!(&t.route, Route::Watch { id, .. } if id == v));
         let current_owns = a.tabs.get(a.active_tab).and_then(|t| t.player.as_ref()) == Some(player)
             || video.as_ref().is_some_and(|v| matches!(&a.route, Route::Watch { id, .. } if id == v));
@@ -480,7 +483,7 @@ pub fn play_previous(window: &mut Window, cx: &mut App) {
     match p.update(cx, |p, _| p.take_played_before()) {
         Some(v) => navigate(Route::Watch { id: v.id, playlist: None, start: None }, window, cx),
         None => p.update(cx, |p, cx| {
-            p.seek_to(0.0);
+            p.seek_to_start();
             cx.notify();
         }),
     }
@@ -907,6 +910,10 @@ mod tab_playback_smoke {
         anyhow::bail!("The test video did not reach {at}s");
     }
 
+    fn video_off(playback: &Entity<Player>, cx: &App) -> bool {
+        playback.read(cx).mpv().and_then(|p| p.get_string("vid")).as_deref() == Some("no")
+    }
+
     #[::core::prelude::v1::test]
     #[ignore = "starts native windows and plays public YouTube videos"]
     fn tabs_keep_playing_and_pip_stays_with_its_tab() {
@@ -944,9 +951,20 @@ mod tab_playback_smoke {
                     });
                     wait_for_playback(&second, 0.5, cx).await?;
                     wait_for_playback(&first, first_time + 0.5, cx).await?;
-                    cx.update(|cx| anyhow::Result::<()>::Ok({
+                    cx.update(|cx| {
                         anyhow::ensure!(first != second, "tabs reused one player");
-                        anyhow::ensure!(first.read(cx).mpv().and_then(|p| p.get_string("vid")).as_deref() == Some("no"), "background player still decodes video");
+                        anyhow::ensure!(!video_off(&first, cx), "the background tab lost its picture at once (#707)");
+                        Ok(())
+                    })?;
+                    // The picture is dropped once the tab has been in the background for a minute.
+                    let mut dropped = false;
+                    for _ in 0..75 {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        dropped = cx.update(|cx| video_off(&first, cx));
+                        if dropped { break; }
+                    }
+                    anyhow::ensure!(dropped, "background player still decodes video");
+                    cx.update(|cx| anyhow::Result::<()>::Ok({
                         window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(0, w, cx)))?;
                         crate::ui::pip::open(cx);
                         window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.switch_tab(1, w, cx)))?;
@@ -1075,6 +1093,47 @@ mod watch_page_live {
     #[ignore = "starts a native window and plays a public YouTube video"]
     fn expanding_the_mini_player_returns_to_its_tab_with_independent_playback() {
         expand_from_another_tab(true);
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "starts a native window and plays a public YouTube video"]
+    fn scrolling_past_the_video_shows_the_mini_player() {
+        use crate::ui::slot::{MiniSlot, dismiss_scroll_mini, scroll_mini};
+        run_app(size(px(1280.), px(800.)), |s| { s.auto_pip = false; s.scroll_mini_player = true; }, async move |window, app, cx| {
+            window.update(cx, |_, w, cx| app.update(cx, |app, cx| app.go(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: Some(5.) }, w, cx)))?;
+            let p = cx.update(|cx| player(cx));
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if cx.update(|cx| p.read(cx).time > 5.5) { break; }
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let scroll = async |y: f32, cx: &mut AsyncApp| {
+                cx.update(|cx| {
+                    let page = app.read(cx).page.clone().downcast::<crate::ui::pages::watch::WatchPage>().unwrap();
+                    page.update(cx, |page, cx| { page.scroll_to(px(-y)); cx.notify(); });
+                });
+                cx.background_executor().timer(Duration::from_millis(600)).await;
+                cx.update(|cx| scroll_mini(cx))
+            };
+            anyhow::ensure!(!scroll(0., cx).await, "shown at the top");
+            anyhow::ensure!(!scroll(100., cx).await, "shown while the video is still partly visible");
+            anyhow::ensure!(scroll(900., cx).await, "not shown after scrolling past the video");
+            anyhow::ensure!(cx.update(|cx| cx.global::<MiniSlot>().0.get()).is_some(), "the mini player was not drawn");
+            // expand: scrolls back up instead of reloading the page
+            window.update(cx, |_, w, cx| super::return_to_player_tab(Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: None, start: None }, &p, w, cx))?;
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            anyhow::ensure!(!cx.update(|cx| scroll_mini(cx)), "expand did not scroll back to the video");
+            // close: hidden, still playing, back after the video has been seen again
+            anyhow::ensure!(scroll(900., cx).await, "not shown the second time");
+            anyhow::ensure!(cx.update(|cx| dismiss_scroll_mini(cx)), "close did nothing");
+            anyhow::ensure!(!scroll(950., cx).await, "came back while still scrolled down");
+            anyhow::ensure!(cx.update(|cx| !p.read(cx).paused && p.read(cx).video.is_some()), "closing stopped the video");
+            anyhow::ensure!(!scroll(0., cx).await);
+            anyhow::ensure!(scroll(900., cx).await, "did not come back after closing");
+            cx.update(|_| store::update_settings(|s| s.scroll_mini_player = false));
+            anyhow::ensure!(!scroll(950., cx).await, "shown with the setting off");
+            Ok(())
+        });
     }
 
     fn history_count() -> i64 {
@@ -1366,6 +1425,7 @@ impl Render for Shell {
             Route::Shorts(_) => true,
             _ => false,
         };
+        let has_slot = has_slot && !crate::ui::slot::scroll_mini(cx);
         let clip = cx.global::<crate::ui::slot::PageClip>().0.clone();
         let main = has_slot.then(|| crate::ui::pip::main_surface(&a.main_view, cx).clip(clip.clone()));
         // only over a thumbnail drawn on this page (the slot is cleared when a
@@ -1398,6 +1458,9 @@ pub struct AppView {
     tabs: Vec<Tab>,
     active_tab: usize,
     next_tab_id: u64,
+    /// Tabs opened in the background from the current tab, so the next one goes
+    /// after them, in the order they were opened, like a browser: (tab id, count)
+    bg_opened: (u64, usize),
     independent_tab_playback: bool,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
@@ -1524,6 +1587,19 @@ impl AppView {
         }
         p.update(cx, |p, cx| p.stop(cx));
         self.explicit_miniplayer = false;
+    }
+
+    /// From the scroll mini player, "back to the video" is just a scroll up.
+    fn scroll_to_player(&mut self, cx: &mut Context<Self>) -> bool {
+        if !crate::ui::slot::scroll_mini(cx) {
+            return false;
+        }
+        let Ok(page) = self.page.clone().downcast::<super::pages::watch::WatchPage>() else { return false };
+        page.update(cx, |page, cx| {
+            page.scroll_to(px(0.));
+            cx.notify();
+        });
+        true
     }
 
     fn mini_video(player: &Player) -> Option<&VideoItem> {
@@ -1793,6 +1869,13 @@ impl AppView {
         }).detach();
         crate::perf::mark("start page");
         crate::updater::check_on_startup(cx);
+        #[cfg(windows)]
+        if store::started_by_autostart() {
+            // started at sign-in: go straight to the notification area
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|window, _| { crate::tray::hide_now(window); });
+            });
+        }
         if let Route::Search(q) = &start {
             let q = q.clone();
             search.update(cx, |st, cx| st.set_value(q, window, cx));
@@ -1836,6 +1919,7 @@ impl AppView {
             tabs,
             active_tab,
             next_tab_id,
+            bg_opened: (0, 0),
             independent_tab_playback,
             had_mini_video: false,
             route: start,
@@ -2430,6 +2514,8 @@ impl AppView {
             self.history.remove(0);
         }
         self.forward.clear();
+        // a new page starts a new run of background tabs
+        self.bg_opened = (0, 0);
         window.set_window_title(&format!("{} - Stream Tube", self.route.title()));
         window.focus(&self.focus, cx);
         cx.notify();
@@ -2449,9 +2535,13 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        // right after the current tab, like a browser
-        let at = self.active_tab + 1;
+        // right after the current tab, like a browser; tabs opened in the
+        // background one after another line up in the order they were opened
+        let current = self.tabs.get(self.active_tab).map(|t| t.id).unwrap_or(0);
+        let after = if !switch && self.bg_opened.0 == current { self.bg_opened.1 } else { 0 };
+        let at = (self.active_tab + 1 + after).min(self.tabs.len());
         self.tabs.insert(at, Tab::new(id, route, false));
+        self.bg_opened = if switch { (0, 0) } else { (current, after + 1) };
         if switch {
             self.switch_tab(at, window, cx);
         } else {
@@ -2595,6 +2685,7 @@ impl AppView {
     }
 
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.bg_opened = (0, 0);
         if self.tabs.len() < 2 || index >= self.tabs.len() || self.tabs[index].pinned {
             return;
         }
@@ -2872,6 +2963,10 @@ impl AppView {
                 self.remember_tab_video(&id, cx);
             }
             self.forward.push((cur_r, cur_p));
+            // back on History after watching: bring YouTube's list up to date
+            if self.route == Route::History {
+                super::history::refresh_current(cx, true);
+            }
             if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
                 toggle_fullscreen(window, cx);
             }
@@ -3660,7 +3755,7 @@ impl AppView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(56.))
+            .h(rems(3.5))
             .pl_4()
             .bg(p.bg)
             .child(
@@ -3688,9 +3783,15 @@ impl AppView {
                             .when(!can_forward, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                     )
+                    .when(roomy, |d| d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx)))))
+                    // like a browser's home button, after reload: back to the home page
+                    .child(
+                        icon_button("home", "house", cx)
+                            .tooltip(|window, cx| component::tooltip::Tooltip::new(t("Home")).build(window, cx))
+                            .on_click(|_, window, cx| navigate(Route::Home, window, cx)),
+                    )
                     .when(roomy, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
+                        d.child(
                                 icon_button("new-tab", "plus", cx)
                                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
                             )
@@ -3742,7 +3843,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(64.))
+                            .w(rems(4.))
                             .h_10()
                             .rounded_r_full()
                             .border_1()
@@ -3764,9 +3865,9 @@ impl AppView {
                                     .id("suggestions")
                                     .when(cfg!(target_os = "linux"), |d| d.occlude())
                                     .absolute()
-                                    .top(px(44.))
+                                    .top(rems(2.75))
                                     .left_0()
-                                    .right(px(64.))
+                                    .right(rems(4.))
                                     .py_2()
                                     .rounded_xl()
                                     .bg(p.surface2)
@@ -4026,7 +4127,7 @@ impl AppView {
                         .when(active, |d| d.bg(p.chip))
                         .hover(move |s| s.bg(p.hover))
                         .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
-                        .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(label)),
+                        .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(t(label))),
                     r,
                     None,
                     cx,
@@ -4056,14 +4157,14 @@ impl AppView {
                 .items_center()
                 .gap_5()
                 .px_3()
-                .h(px(38.))
+                .h(rems(2.375))
                 .rounded_lg()
                 .cursor_pointer()
                 .text_sm()
                 .text_color(p.text)
                 .when(active, |d| d.bg(p.chip).font_weight(FontWeight::MEDIUM))
                 .hover(move |s| s.bg(p.hover))
-                .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(lead))
+                .child(div().flex().flex_none().items_center().justify_center().size(rems(1.5)).child(lead))
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
         let ic = |name: &str, active: bool| -> AnyElement {
@@ -4104,7 +4205,7 @@ impl AppView {
             .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
             .child(sep())
             .child(Self::bind_sidebar_nav(
-                heading("You").id("s-you").cursor_pointer().rounded_lg().h(px(38.)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
+                heading("You").id("s-you").cursor_pointer().rounded_lg().h(rems(2.375)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
                 Route::Library,
                 None,
                 cx,
@@ -4274,7 +4375,7 @@ impl AppView {
         let p = pal(cx);
         let pl = player(cx);
         let video = Self::mini_video(pl.read(cx))?.clone();
-        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) && !crate::ui::slot::scroll_mini(cx) {
             return None;
         }
         let id = video.id.clone();
@@ -4317,7 +4418,7 @@ impl AppView {
                         .cursor_grab()
                         .on_mouse_down(MouseButton::Left, start(false))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if std::mem::take(&mut this.mini_dragged) {
+                            if std::mem::take(&mut this.mini_dragged) || this.scroll_to_player(cx) {
                                 return;
                             }
                             let route = if is_short && !store::settings_snapshot().shorts_in_player {
@@ -5292,7 +5393,7 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
     let gap = div()
         .id(id)
         .relative()
-        .h(px(56.))
+        .h(rems(3.5))
         .window_control_area(WindowControlArea::Drag)
         .child(control_rect(WindowControlArea::Drag));
     #[cfg(target_os = "linux")]
@@ -5316,8 +5417,8 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(46.))
-            .h(px(56.))
+            .w(rems(2.875))
+            .h(rems(3.5))
             .relative()
             .text_color(p.text)
             .window_control_area(area)

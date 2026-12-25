@@ -28,7 +28,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -55,6 +54,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.foundation.text.appendInlineContent
 import com.streamtube.app.data.innertube.ChatMessage
 import com.streamtube.app.data.innertube.ChatRole
+import com.streamtube.app.ui.FocusSurface
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
 import com.streamtube.app.ui.components.Avatar
@@ -66,7 +66,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun LiveChatTeaser(ctrl: LiveChatController, onClick: () -> Unit) {
     val st by ctrl.state.collectAsState()
-    Surface(
+    FocusSurface(
         onClick = onClick, shape = RoundedCornerShape(12.dp), color = StreamTubeTheme.extra.chip,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
     ) {

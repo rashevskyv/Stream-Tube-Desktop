@@ -102,6 +102,7 @@ import com.streamtube.app.ui.components.VerifiedBadge
 import com.streamtube.app.ui.components.rememberRichText
 import com.streamtube.app.ui.components.shimmer
 import com.streamtube.app.ui.describe
+import com.streamtube.app.ui.focusClickable
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import com.streamtube.app.util.Format
 import kotlinx.coroutines.flow.StateFlow
@@ -255,7 +256,7 @@ private fun SortChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier.height(32.dp).clip(RoundedCornerShape(8.dp))
             .background(if (selected) MaterialTheme.colorScheme.onSurface else extra.chip)
-            .clickable(onClick = onClick).padding(horizontal = 12.dp),
+            .focusClickable(RoundedCornerShape(8.dp), onClick = onClick).padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
