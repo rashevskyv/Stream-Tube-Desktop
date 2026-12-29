@@ -1351,7 +1351,13 @@ impl WatchPage {
                                 d.child(pill(SharedString::from(format!("comment-reply-{}", id)), None, "Reply", cx)
                                     .on_click(cx.listener(move |this, _, window, cx| this.compose_comment(Some(id.clone()), params.clone(), window, cx))))
                             })
-                            .when(c.hearted, |d| d.child(icon("heart").size_4().text_color(rgb(0xff0033)))),
+                            .when(c.hearted, |d| {
+                                let creator = match &self.info {
+                                    Load::Ready(w) => Some((w.channel.avatar.clone(), w.channel.name.clone())),
+                                    _ => None,
+                                };
+                                d.child(creator_heart(creator, cx))
+                            }),
                     )
                     .children(self.comment_editor(Some(&c.id), cx))
                     .when_some(token.filter(|_| !is_reply), |d, tok| {

@@ -1577,6 +1577,13 @@ impl SettingsPage {
             })
             .child(row("Check for updates at startup", "", switch("upd-auto", s.check_updates, |s, v| s.check_updates = v, cx), cx))
             .child(row("Delete downloaded installer after update", "Frees disk space once the update finishes installing", switch("upd-del", s.delete_installer_after_update, |s, v| s.delete_installer_after_update = v, cx), cx))
+            .when_some(Some(crate::updater::installers_size()).filter(|b| *b > 0), |d, bytes| {
+                let size = tf!("{0} MB", format_args!("{:.0}", (bytes as f64 / 1_048_576.0).max(1.0)));
+                d.child(row("Downloaded installers", &size, pill("upd-clear", Some("trash-2"), "Delete", cx).on_click(|_, _, cx| {
+                    crate::updater::delete_installers();
+                    cx.refresh_windows();
+                }), cx))
+            })
             .child(row("Releases", "Changelog and downloads on GitHub", pill("upd-page", Some("external-link"), "Open", cx).on_click(|_, _, _| {
                 let _ = open::that(crate::updater::RELEASES_PAGE);
             }), cx))

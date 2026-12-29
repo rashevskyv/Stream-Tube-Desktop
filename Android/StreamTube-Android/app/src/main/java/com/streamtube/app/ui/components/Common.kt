@@ -50,11 +50,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.streamtube.app.ui.FocusSurface
@@ -209,6 +213,25 @@ fun LazyGridState.OnNearEnd(buffer: Int = 6, onLoadMore: () -> Unit) {
 }
 
 /**
+ * Keeps a drag that scrolled the list back to its top from carrying on into a pull to refresh.
+ * Only a pull that starts at the top refreshes.
+ */
+internal class PullFromTopOnly : NestedScrollConnection {
+    private var scrolledList = false
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (source != NestedScrollSource.UserInput) return Offset.Zero
+        if (consumed.y > 0f) scrolledList = true
+        return if (scrolledList && available.y > 0f) Offset(0f, available.y) else Offset.Zero
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        scrolledList = false
+        return Velocity.Zero
+    }
+}
+
+/**
  * Pull to refresh whose spinner shows below the screen's top bar (which overlays the list), and
  * stays while the refresh runs, like YouTube's.
  */
@@ -225,13 +248,21 @@ fun RefreshBox(
     androidx.compose.material3.pulltorefresh.PullToRefreshBox(
         isRefreshing = refreshing, onRefresh = onRefresh, modifier = modifier, state = state,
         indicator = {
-            androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator(
+            androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.IndicatorBox(
                 state = state, isRefreshing = refreshing,
                 modifier = Modifier.align(androidx.compose.ui.Alignment.TopCenter).padding(top = topInset),
                 containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh,
-                color = androidx.compose.material3.MaterialTheme.colorScheme.primary,
-            )
+            ) {
+                val color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                // The arc grows with the pull, then goes on turning while the page refreshes.
+                if (refreshing) Spinner(Modifier.size(22.dp), color)
+                else androidx.compose.foundation.Canvas(Modifier.size(22.dp)) {
+                    val pull = state.distanceFraction.coerceIn(0f, 1f)
+                    arc(color.copy(alpha = color.alpha * pull), -90f + pull * 90f, pull * 288f, 2.5.dp)
+                }
+            }
         },
-        content = content,
-    )
+    ) {
+        Box(Modifier.nestedScroll(remember { PullFromTopOnly() }), content = content)
+    }
 }

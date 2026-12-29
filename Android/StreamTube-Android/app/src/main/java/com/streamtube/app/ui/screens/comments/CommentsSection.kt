@@ -58,7 +58,7 @@ import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -188,7 +188,7 @@ fun CommentsSection(
                             if (c.repliesToken != null || rs != null) RepliesBlock(c, rs, ctrl, row)
                         }
                     }
-                    if (state.loadingMore) item { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp)) } }
+                    if (state.loadingMore) item { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { Spinner(Modifier.size(28.dp)) } }
                     if (state.moreError != null) item { ErrorState(state.moreError!!, onRetry = { ctrl.retryMore() }) }
                 }
             }
@@ -281,7 +281,7 @@ private fun TimedList(state: CommentsUi, progress: StateFlow<Progress>, row: Com
                     if (state.timedLoading) "Finding comments with timestamps…" else "${state.timed.size} comments mention a moment. They appear as the video reaches it.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f),
                 )
-                if (state.timedLoading) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                if (state.timedLoading) Spinner(Modifier.size(14.dp), strokeWidth = 2.dp)
             }
         }
         if (shown.isEmpty() && !state.timedLoading) item(key = "timed-empty") {
@@ -309,7 +309,7 @@ private fun RepliesBlock(c: WebComment, rs: RepliesUi?, ctrl: CommentsController
         rs?.items?.forEach { r -> CommentRow(r, row, small = true) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             when {
-                rs?.loading == true -> CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
+                rs?.loading == true -> Spinner(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
                 rs == null || (rs.items.isEmpty() && rs.error == null) -> if (c.repliesToken != null) {
                     val n = c.replyCount.trim()
                     Row(
@@ -464,7 +464,7 @@ private fun Composer(
                 }
                 Spacer(Modifier.width(4.dp))
                 IconButton(onClick = { keyboard?.hide(); onSend() }, enabled = text.isNotBlank() && !sending) {
-                    if (sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
                     else Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (text.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

@@ -5,11 +5,13 @@ import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -39,11 +41,14 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -51,6 +56,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.requestFocus
@@ -75,6 +81,7 @@ import com.streamtube.app.ui.LocalContainer
 import com.streamtube.app.ui.LocalSettings
 import com.streamtube.app.ui.StreamTubeRoot
 import com.streamtube.app.ui.components.Chip
+import com.streamtube.app.ui.components.MainTopBar
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.rememberFocusRingIndication
 import com.streamtube.app.ui.screens.channel.ChannelScreen
@@ -277,6 +284,116 @@ class ScreensTest {
         compose.onAllNodes(hasContentDescription("Subscriptions")).onFirst().assertExists()
     }
 
+    @Test
+    fun topBarConsumesTouchesOverTheFeed() {
+        var feedClicks = 0
+        host {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().clickable { feedClicks++ })
+                MainTopBar()
+            }
+        }
+        compose.onNodeWithText("Stream Tube").performTouchInput { click() }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, feedClicks)
+        compose.onNodeWithContentDescription("Search").performClick()
+        org.junit.Assert.assertEquals("search:null", opened.last())
+        // a finger rarely stays still during a tap
+        val before = opened.size
+        compose.onNodeWithContentDescription("Search").performTouchInput {
+            down(center)
+            moveBy(androidx.compose.ui.geometry.Offset(3f, 2f))
+            moveBy(androidx.compose.ui.geometry.Offset(2f, 1f))
+            up()
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(before + 1, opened.size)
+    }
+
+    @Test
+    fun onlyAPullFromTheTopRefreshes() {
+        var refreshes = 0
+        val list = androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = 3)
+        host {
+            com.streamtube.app.ui.components.RefreshBox(false, { refreshes++ }, 0.dp, Modifier.fillMaxSize().testTag("feed")) {
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), list) {
+                    items(30) { Box(Modifier.fillMaxWidth().height(100.dp)) }
+                }
+            }
+        }
+        fun pull() {
+            compose.onNodeWithTag("feed").performTouchInput {
+                down(androidx.compose.ui.geometry.Offset(centerX, height * 0.05f))
+                repeat(20) { moveBy(androidx.compose.ui.geometry.Offset(0f, height * 0.045f)) }
+                up()
+            }
+            compose.waitForIdle()
+        }
+        pull()
+        org.junit.Assert.assertEquals(0, list.firstVisibleItemIndex)
+        org.junit.Assert.assertEquals(0, list.firstVisibleItemScrollOffset)
+        org.junit.Assert.assertEquals(0, refreshes)
+        pull()
+        org.junit.Assert.assertEquals(1, refreshes)
+    }
+
+    @Test
+    fun panelsKeepTouchesFromThePageUnderThem() {
+        var played = 0
+        host {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().clickable { played++ })
+                com.streamtube.app.ui.screens.watch.PanelScaffold("Comments", onClose = {}) { Box(Modifier.fillMaxSize().testTag("empty")) }
+            }
+        }
+        compose.onNodeWithTag("empty").performTouchInput { click(bottomCenter - androidx.compose.ui.geometry.Offset(0f, 5f)) }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, played)
+    }
+
+    @Test
+    fun pullingUpFromTheSeekbarStartsPreciseSeeking() {
+        var scrub: Long? = null
+        var sought = -1L
+        var pulled = 0
+        var moved = 0f
+        host {
+            var at by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Long?>(null) }
+            Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                com.streamtube.app.ui.screens.watch.Seekbar(
+                    0, 0, 100_000, emptyList(), emptyList(), showThumb = true, scrubMs = at,
+                    onScrub = { at = it; scrub = it }, onSeek = { sought = it },
+                    onPullUp = { pulled++ }, onFineDrag = { moved += it }, modifier = Modifier.testTag("bar"),
+                )
+            }
+        }
+        val bar = compose.onNodeWithTag("bar")
+        fun o(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x, y)
+        bar.performTouchInput { down(o(width * 0.2f, centerY)); moveTo(o(width * 0.4f, centerY)); moveTo(o(width * 0.5f, centerY)); up() }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(50_000.0, sought.toDouble(), 500.0)
+        org.junit.Assert.assertEquals(null, scrub)
+
+        sought = -1
+        bar.performTouchInput {
+            down(o(width * 0.2f, centerY)); moveTo(o(width * 0.5f, centerY))
+            moveTo(o(width * 0.5f, centerY - 60.dp.toPx())); moveTo(o(width * 0.5f + 30f, centerY - 60.dp.toPx())); up()
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(1, pulled)
+        org.junit.Assert.assertEquals(30f, moved, 0.5f)
+        org.junit.Assert.assertEquals(-1L, sought)
+        org.junit.Assert.assertEquals(50_000.0, scrub!!.toDouble(), 500.0)
+    }
+
+    @Test
+    fun shortsRemembersThePageItWasOn() {
+        val list = (0 until 10).map { VideoItem("short$it", "Short $it", durationSec = 30) }
+        val vm = com.streamtube.app.ui.screens.shorts.ShortsViewModel(c, com.streamtube.app.ui.ShortsSession(list, 1))
+        vm.extendFrom(4)
+        org.junit.Assert.assertEquals(4, vm.page)
+    }
+
     @Test fun settingsPages() {
         host { SettingsScreen(null) }
         shot("settings_root")
@@ -310,8 +427,79 @@ class ScreensTest {
 
     @Test fun settingsSponsorBlock() { host { SettingsScreen("sponsorblock") }; settle(3000); shot("settings_sponsorblock") }
     @Test fun settingsPlayer() { host { SettingsScreen("player") }; shot("settings_player") }
+    /** Exactly one launcher icon at a time, and it opens the app. */
+    @Test fun launcherIconFollowsTheAccent() {
+        val app = compose.activity.applicationContext
+        val launcher = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_LAUNCHER).setPackage(app.packageName)
+        fun shown() = app.packageManager.queryIntentActivities(launcher, 0).map { it.activityInfo.name.substringAfterLast('.') }.filter { it == "MainActivity" || it.startsWith("Icon") }
+        org.junit.Assert.assertEquals(listOf("MainActivity"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFF3EA6FF)
+        org.junit.Assert.assertEquals(listOf("IconBlue"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFFFF0033)
+        org.junit.Assert.assertEquals(listOf("IconRed"), shown())
+        com.streamtube.app.AppIcon.applyLauncher(app, 0xFFF0307E)
+        org.junit.Assert.assertEquals(listOf("MainActivity"), shown())
+    }
+
     @Test fun settingsGeneral() { host { SettingsScreen("general") }; shot("settings_general") }
     @Test fun settingsBackup() { host { SettingsScreen("backup") }; shot("settings_backup") }
+
+    @Test
+    fun settingsHidesExtraPlayerButtons() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Hide extra player buttons")
+        compose.onAllNodes(hasText("Hide extra player buttons") and hasClickAction()).onLast().performClick()
+        waitFor(10_000, "the hide player actions setting") { c.settings.settings.value.hidePlayerActions }
+        runBlocking { c.settings.set(K.hidePlayerActions, false) }
+        waitFor(10_000, "the setting reset") { !c.settings.settings.value.hidePlayerActions }
+    }
+
+    @Test
+    fun extraPlayerButtonsAreHiddenWhenSettingIsOn() {
+        runBlocking { c.settings.set(K.hidePlayerActions, true) }
+        waitFor(10_000, "the hide player actions setting") { c.settings.settings.value.hidePlayerActions }
+        host {
+            com.streamtube.app.ui.screens.watch.FullscreenActions(
+                com.streamtube.app.ui.screens.watch.WatchViewModel(c), c.player.state.value, {}, {},
+            )
+        }
+        compose.waitForIdle()
+        org.junit.Assert.assertEquals(0, compose.onAllNodes(hasText("Like")).fetchSemanticsNodes().size)
+        org.junit.Assert.assertEquals(0, compose.onAllNodes(hasText("Dislike")).fetchSemanticsNodes().size)
+        runBlocking { c.settings.set(K.hidePlayerActions, false) }
+    }
+
+    @Test
+    fun settingsControlsTimeoutShowsTwoSeconds() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Hide controls after")
+        compose.onAllNodes(hasText("Hide controls after") and hasClickAction()).onLast().performClick()
+        settle(600)
+        compose.onNode(hasText("2 seconds") and hasClickAction()).performClick()
+        waitFor(10_000, "the controls timeout setting") { c.settings.settings.value.controlsTimeoutSec == 2 }
+        compose.onNode(hasText("2 seconds")).assertExists()
+    }
+
+    @Test
+    fun settingsDoubleTapSeekShowsFiveSeconds() {
+        host { SettingsScreen(null) }
+        compose.onNode(hasSetTextAction()).performTextInput("Double-tap to seek")
+        compose.onAllNodes(hasText("Double-tap to seek") and hasClickAction()).onLast().performClick()
+        settle(600)
+        compose.onNode(hasText("5 seconds") and hasClickAction()).performClick()
+        waitFor(10_000, "the double-tap seek setting") { c.settings.settings.value.doubleTapSeekSec == 5 }
+        compose.onNode(hasText("5 seconds")).assertExists()
+    }
+
+    fun settingsCaptionAlignmentCanBeChanged() {
+        host { SettingsScreen("captions") }
+        compose.onNode(hasText("Caption alignment")).performClick()
+        settle(600)
+        compose.onNode(hasText("Left") and hasClickAction()).performClick()
+        waitFor(10_000, "the caption alignment setting") { c.settings.settings.value.captionAlign == "left" }
+        runBlocking { c.settings.set(K.captionAlign, "center") }
+        waitFor(10_000, "the setting reset") { c.settings.settings.value.captionAlign == "center" }
+    }
 
     @Test fun settingsChoiceDialog() {
         host { SettingsScreen("player") }
@@ -338,6 +526,29 @@ class ScreensTest {
         host { LibraryScreen() }
         settle()
         shot("library")
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun libraryRussian() {
+        seedLibrary()
+        host { LibraryScreen() }
+        settle(1000)
+        compose.onAllNodes(hasText("История")).onFirst().assertExists()
+        compose.onNodeWithText("Плейлисты").assertExists()
+        compose.onAllNodes(hasText("Посмотреть позже")).onFirst().assertExists()
+        compose.onAllNodes(hasText("Понравившиеся видео")).onFirst().assertExists()
+        compose.onNodeWithText("Вы не вошли в аккаунт").assertExists()
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w411dp-h891dp-port")
+    fun localPlaylistRussian() {
+        seedLibrary()
+        host { LocalPlaylistScreen(AppDatabase.WATCH_LATER) }
+        settle(1000)
+        compose.onAllNodes(hasText("Посмотреть позже")).onFirst().assertExists()
+        compose.onAllNodes(hasText("Приватный", substring = true)).onFirst().assertExists()
     }
 
     @Test fun history() {
